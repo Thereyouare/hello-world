@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.FrameNodeHeartbeatMapper">
+
+    <!-- 心跳快照回写：只写快照列，last_heartbeat_time 用数据库 now() 保持与库时钟一致 -->
+    <update id="updateSnapshot">
+        update b_frame_node
+           set node_name = #{nodeName},
+               host_ip = #{hostIp},
+               host_port = #{hostPort},
+               cpu_cores = #{cpuCores},
+               mem_total = #{memTotal},
+               disk_free = #{diskFree},
+               agent_version = #{agentVersion},
+               image_root_dir = #{imageRootDir},
+               running_tasks = #{runningTasks},
+               cpu_usage = #{cpuUsage},
+               mem_usage = #{memUsage},
+               disk_usage = #{diskUsage},
+               last_heartbeat_time = now()
+         where node_name = #{nodeName}
+           and is_deleted = '0'
+    </update>
+
+    <!-- 控制面补发 node_code：register_time 只在首次落值（ifnull），不覆盖既有注册时间 -->
+    <update id="fillNodeCode">
+        update b_frame_node
+           set node_code = #{nodeCode},
+               register_time = ifnull(register_time, #{time}),
+               update_time = #{time}
+         where id = #{nodeId}
+    </update>
+</mapper>

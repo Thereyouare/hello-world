@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.FrameTaskWriteMapper">
+
+    <!-- 开始执行：status=2 + begin_time；参数列一律不动（执行端只写 11 个结果列） -->
+    <update id="markRunning">
+        update b_frame_task
+           set status = 2,
+               begin_time = #{beginTime},
+               node_name = #{nodeName},
+               update_time = #{beginTime}
+         where task_no = #{taskNo}
+    </update>
+
+    <!-- 结束收口：status 3/4 + 结束时间、耗时、失败原因，成功与失败共用同一条语句 -->
+    <update id="markFinished">
+        update b_frame_task
+           set status = #{status},
+               end_time = #{endTime},
+               api_begin_time = #{apiBeginTime},
+               api_end_time = #{apiEndTime},
+               cost_ms = #{costMs},
+               fail_reason = #{failReason},
+               node_name = #{nodeName},
+               grab_time = #{grabTime},
+               frame_no = #{frameNo},
+               update_time = #{endTime}
+         where task_no = #{taskNo}
+    </update>
+</mapper>

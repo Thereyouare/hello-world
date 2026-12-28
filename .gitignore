@@ -1,0 +1,54 @@
+HELP.md
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### 部署配置（含 SSH 明文口令，禁止提交） ###
+.deploy-config.json
+deploy-fire-capture.py.local
+
+### 临时远程运维脚本（本机自用） ###
+.scratch/
+
+### 数据目录 ###
+data/
+*.log
+logs/
+
+### 本地构建输出（target/ 被工作区 ACL 锁住时的替代目录，见 pom.xml 的 frame.build.dir） ###
+build-verify/
+build-tmp-*/
+build-t2/
+build-test/
+build-probe/
+
+### IDE ###
+.idea/
+*.iws
+*.iml
+*.ipr
+.vscode/
+.classpath
+.project
+.settings/
+bin/
+nbproject/private/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+/nbbuild/
+/dist/
+/nbdist/
+/.atom/
+/build/
+/dist/
+/target/
+
+### OS ###
+.DS_Store
+Thumbs.db
+
+### 应用 ###
+*.log
+*.log.*

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.AiConfigMapper">
+
+    <!-- 按配置 ID 批量取算法配置：只取调用要用的四列，不读 app_key 与子表（密钥走信封、参数走快照） -->
+    <select id="selectConfigsByIds" resultType="plus.fire.frame.modules.ai.entity.AiConfig">
+        select id, api_url, timeout, retry_times, status
+          from b_ai_config
+         where is_deleted = '0'
+           and id in
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </select>
+</mapper>

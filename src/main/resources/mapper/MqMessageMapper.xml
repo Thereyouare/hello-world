@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.MqMessageMapper">
+
+    <!-- 原子领取：只有仍处于「可领取」状态的消息才能被置为消费中；
+         where msg_status in (...) 与执行判定是同一条语句，两个节点同时领只有一个能更新到行；
+         领取即写入 consume_node_id（b_frame_node 主键）：领取即归属，卡在消费中的行也能统计到节点 -->
+    <update id="markConsuming">
+        update b_mq_message
+           set msg_status = #{consuming},
+               consume_start_time = #{time},
+               consume_node_id = #{consumeNodeId}
+         where id = #{msgId}
+           and msg_status in
+        <foreach collection="claimable" item="code" open="(" separator="," close=")">#{code}</foreach>
+    </update>
+
+    <!-- 收口消息状态：成功写 3、失败写 4；fail_reason 是 char(1)，只接单个失败码；
+         consume_node_id 已在领取时写入，收口不重复写 -->
+    <update id="markFinished">
+        update b_mq_message
+           set msg_status = #{msgStatus},
+               consume_time = #{time},
+               fail_reason = #{failReason,jdbcType=CHAR}
+         where id = #{msgId}
+    </update>
+
+    <!-- 按节点统计某终态消息数：consumedTotal/failedTotal 的真源，低频（快照/心跳时）调用 -->
+    <select id="countByNodeAndStatus" resultType="long">
+        select count(*)
+          from b_mq_message
+         where consume_node_id = #{consumeNodeId}
+           and msg_status = #{msgStatus}
+    </select>
+</mapper>

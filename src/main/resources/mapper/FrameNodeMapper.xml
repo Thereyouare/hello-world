@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.FrameNodeMapper">
+
+    <select id="selectByNodeName" resultType="plus.fire.frame.modules.node.domain.entity.FrameNode">
+        select * from b_frame_node where node_name = #{nodeName} and is_deleted = '0' limit 1
+    </select>
+
+    <!-- H4 下发的磁盘告警水位落库到本节点行：磁盘保护是节点级的，重启后不丢；
+         执行端边界内只更新这一列（运行参数，不动业务列） -->
+    <update id="updateDiskWarnPercent">
+        update b_frame_node
+           set disk_warn_percent = #{diskWarnPercent},
+               update_time = now()
+         where node_name = #{nodeName}
+           and is_deleted = '0'
+    </update>
+</mapper>

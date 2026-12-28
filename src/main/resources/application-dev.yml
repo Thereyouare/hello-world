@@ -1,0 +1,56 @@
+############################################################
+# 火情预警抽帧服务 开发环境配置
+# 数据库与控制管理应用（ruoyi-admin 数据源 master）同一个库：
+#   192.168.2.126:3307 / intelligent_fire_warning
+# 环境变量命名与主工程保持一致，部署时按需覆盖
+############################################################
+
+spring:
+  datasource:
+    type: com.zaxxer.hikari.HikariDataSource
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3307}/${DB_NAME:intelligent_fire_warning_dev}?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=true&serverTimezone=GMT%2B8&autoReconnect=true&rewriteBatchedStatements=true&allowPublicKeyRetrieval=true&nullCatalogMeansCurrent=true
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:HiLZW5752108@}
+    hikari:
+      # 开发环境连接池小一点，和生产（16）区分开
+      pool-name: FrameHikariPool
+      minimum-idle: 2
+      maximum-pool-size: ${DB_POOL_SIZE:8}
+      connection-timeout: 3000
+      idle-timeout: 300000
+      max-lifetime: 1200000
+      connection-test-query: SELECT 1
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:192.168.100.53:9092}
+  # 与控制面共用同一 Redis 实例与同一 database（U3 裁定），靠 frame:stream:/frame:lock:stream: 前缀隔离。
+  # 禁止 FLUSHDB / KEYS：同一个库里有控制面的缓存与会话数据。
+  data:
+    redis:
+      host: ${REDIS_HOST:47.109.146.140}
+      port: ${REDIS_PORT:6379}
+      database: ${REDIS_DATABASE:1}
+      password: ${REDIS_PASSWORD:lzw5752108}
+      timeout: 10s
+      lettuce:
+        pool:
+          max-active: 8
+          max-idle: 8
+          min-idle: 0
+
+frame:
+  # 开发环境打开自管取址，联调 R1 的缓存与换址；生产按灰度为节点的开关
+  stream-cache:
+    enabled: true
+  video-cloud:
+    # 与控制面 device.url 同一取值（取址接口挂在同一个视频云网关上）
+    url: ${VIDEO_CLOUD_URL:http://120.71.149.232:19103/api/dict}
+    app-key: ${VIDEO_CLOUD_APP_KEY:5910240001}
+  control: # 与控制面 node.control.secret 必须完全同值（控制面 dev 预置值见其 application-dev.yml）；
+      # 留空则 H1~H6 全部返回 401（契约「留空 = 拒绝一切下发」），只影响下发，不影响任务消费与抽帧
+      secret: ${FRAME_CONTROL_SECRET:oEVRI4ZJY4QmsPQLQRFtYMPSoeu5SeBa}
+
+
+logging:
+  level:
+    plus.fire.frame: debug

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.NodeTopicSubMapper">
+
+    <!-- 订阅关系与消费位点 upsert：唯一键 uk_node_topic(node_id, topic_name)；
+         主键无自增，必须由调用方带雪花 id；命中唯一键走 update 分支，id 不参与更新 -->
+    <insert id="upsert">
+        insert into b_node_topic_sub
+            (id, node_id, node_code, topic_name, consumer_group, partition_count,
+             current_offset, latest_offset, backlog_count, last_consume_time, collect_time)
+        values
+            (#{id}, #{nodeId}, #{nodeCode}, #{topicName}, #{consumerGroup}, #{partitionCount},
+             #{currentOffset}, #{latestOffset}, #{backlogCount}, #{lastConsumeTime}, #{collectTime})
+        on duplicate key update
+            node_code = values(node_code),
+            partition_count = values(partition_count),
+            current_offset = values(current_offset),
+            latest_offset = values(latest_offset),
+            backlog_count = values(backlog_count),
+            last_consume_time = values(last_consume_time),
+            collect_time = values(collect_time)
+    </insert>
+</mapper>

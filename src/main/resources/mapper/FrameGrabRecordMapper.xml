@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.FrameGrabRecordMapper">
+
+    <!-- 到期图片相对路径：按每行自己的保留天数（image_keep_days）与落库时间比；
+         保留天数为空时用调用方传入的默认值兜底（默认值由代码具名常量提供，不在 SQL 写死）；
+         image_keep_days 为 0/负数时按本行值直接判定为立即到期 -->
+    <select id="selectExpiredImageUrls" resultType="java.lang.String">
+        select image_url
+          from b_frame_grab_record
+         where image_url is not null
+           and image_url != ''
+           and create_time &lt; date_sub(now(), interval coalesce(image_keep_days, #{defaultKeepDays}) day)
+         order by create_time
+         limit #{limit}
+    </select>
+
+    <!-- 复用源直查（单条）：设备一致 + 成功 + 所属任务行存在且未删除
+         + 图片仍在所属任务的有效期内（抓帧时间 + 所属任务复用窗口 >= now，窗口缺失/≤0 排除）
+         + 候选所属任务算法集合与本任务算法集合无交集（逐 id find_in_set = 0），取 grab_time 最近一条；
+         不限制 reuse_hit（复用帧也可作复用源）；本任务算法清单为空时不加重叠条件 -->
+    <select id="selectReuseSource" resultType="plus.fire.frame.modules.capture.domain.entity.FrameGrabRecord">
+        select r.id,
+        r.task_no,
+        r.image_url,
+        r.image_width,
+        r.image_height,
+        r.grab_time
+        from b_frame_grab_record r
+        join b_frame_task t on t.task_no = r.task_no
+        where t.is_deleted = '0'
+        and r.device_code = #{deviceCode}
+        and r.success = 1
+        and t.reuse_window_hours is not null
+        and t.reuse_window_hours > 0
+        and date_add(r.grab_time, interval t.reuse_window_hours hour) >= #{now}
+        and r.image_url is not null
+        and trim(r.image_url) != ''
+        <if test="algoIds != null and algoIds.size() > 0">
+            and t.algo_ids is not null
+            and trim(t.algo_ids) != ''
+            and
+            <foreach item="id" collection="algoIds" separator=" and ">
+                find_in_set(#{id}, replace(trim(t.algo_ids), ' ', '')) = 0
+            </foreach>
+        </if>
+        order by r.grab_time desc
+        limit 1
+    </select>
+
+    <!-- 主算法成功回填：只更新 ai_* 汇总列，显式列名，不碰抽帧记录的其他列 -->
+    <update id="updateAiSuccess">
+        update b_frame_grab_record
+           set algo_name = #{algoName},
+               algo_version = #{algoVersion},
+               ai_has_alarm = #{aiHasAlarm},
+               ai_alarm_type = #{aiAlarmType},
+               ai_confidence = #{aiConfidence},
+               ai_success = 1,
+               ai_recognize_time = #{aiRecognizeTime}
+         where id = #{id}
+    </update>
+
+    <!-- 主算法失败回填：只更新 ai_* 失败列，显式列名，不碰抽帧记录的其他列 -->
+    <update id="updateAiFailure">
+        update b_frame_grab_record
+           set algo_name = #{algoName},
+               algo_version = #{algoVersion},
+               ai_success = 0,
+               ai_error_msg = #{aiErrorMsg},
+               ai_recognize_time = #{aiRecognizeTime}
+         where id = #{id}
+    </update>
+</mapper>

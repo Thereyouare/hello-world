@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="plus.fire.frame.modules.device.mapper.NodeGuardPolicyMapper">
+
+    <!-- 取本节点生效的策略：单节点（scope_type=2）优先，其次所属分组（scope_type=1）；
+         status='1' 才生效；groupId 为 null 时分组分支恒不命中（SQL 里 group_id = null 恒为 unknown） -->
+    <select id="selectEffective" resultType="plus.fire.frame.modules.node.domain.entity.NodeGuardPolicy">
+        select * from b_node_guard_policy
+         where status = '1'
+           and ((scope_type = '2' and node_id = #{nodeId})
+             or (scope_type = '1' and group_id = #{groupId}))
+         order by case when scope_type = '2' then 0 else 1 end, id desc
+         limit 1
+    </select>
+</mapper>
