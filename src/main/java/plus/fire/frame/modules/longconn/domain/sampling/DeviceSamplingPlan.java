@@ -1,5 +1,6 @@
 package plus.fire.frame.modules.longconn.domain.sampling;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -25,6 +26,11 @@ public class DeviceSamplingPlan {
     private final AtomicInteger configVersion = new AtomicInteger(0);
     private volatile PlanStatus status = PlanStatus.ACTIVE;
     private volatile LocalDateTime updatedAt = LocalDateTime.now();
+    /**
+     * 设备统一图片参数：同一设备的所有策略必须用同一份图片口径（宽高/质量/格式/旋转/时间戳），
+     * 批次抽帧一次产出一张图服务所有策略；首条规则登记时确定，最后一条规则摘除时清空。
+     */
+    private volatile FrameProfile deviceFrameProfile;
 
     /**
      * 【方法职责】
@@ -96,6 +102,14 @@ public class DeviceSamplingPlan {
      * @return 被该次写入替换掉的旧规则；此前不存在同一规则标识时返回 null
      */
     public SamplingRule putRule(SamplingRule rule) {
+        // 设备级图片参数一致性校验：批次抽帧一次只产一张图，参数不一致时批次无法同时满足两份口径。
+        // 首条规则登记时确定设备口径；后续规则不一致直接拒绝，由到达链路把任务置为失败收口。
+        FrameProfile profile = rule.getFrameProfile();
+        if (deviceFrameProfile == null) {
+            deviceFrameProfile = profile;
+        } else if (!deviceFrameProfile.equals(profile)) {
+            throw new IllegalArgumentException("同一设备下的策略必须使用统一图片参数");
+        }
         // 以规则标识写入并在覆盖时取回旧规则，调用方据此停用被替换的规则。
         SamplingRule old = rules.put(rule.getRuleId(), rule);
         // 无论写入还是替换都递增版本，保证在途执行能感知配置变化并按需丢弃。
@@ -146,8 +160,58 @@ public class DeviceSamplingPlan {
         if (removed != null) {
             configVersion.incrementAndGet();
             updatedAt = LocalDateTime.now();
+            // 最后一条规则摘除后同步清空设备口径：下一批规则可能换一套图片参数
+            if (rules.isEmpty()) {
+                deviceFrameProfile = null;
+            }
         }
         return removed;
+    }
+
+    /**
+     * 热更指定规则的抽帧间隔：从生效时刻起按新间隔重排节拍，并推进配置版本。
+     *
+     * <p>【业务行为】规则不存在或已失效（非 ACTIVE）时静默返回、不推进版本，
+     * 避免对失效规则的热更制造伪配置变更；热更成功时递增版本并刷新更新时间，
+     * 在途批次按提交时版本判定新旧。</p>
+     *
+     * @param ruleId 规则标识（任务号）
+     * @param intervalSeconds 新的抽帧间隔（秒），必须为正数
+     * @param effectiveAt 热更生效时刻，通常为调用时的当前时刻
+     * @throws IllegalArgumentException 间隔不是正数
+     */
+    public void updateRuleInterval(String ruleId, int intervalSeconds, Instant effectiveAt) {
+        SamplingRule rule = rules.get(ruleId);
+        if (rule == null || !rule.isActive()) {
+            return;
+        }
+        rule.updateInterval(intervalSeconds, effectiveAt);
+        configVersion.incrementAndGet();
+        updatedAt = LocalDateTime.now();
+    }
+
+    /**
+     * 热更指定规则的生效时段：下一个判定轮即按新窗口执行，并推进配置版本。
+     *
+     * <p>【业务行为】与 {@link #updateRuleInterval} 同口径：规则不存在或已失效时静默返回；
+     * 时段窗口对象由调用方解析与校验（非法格式在解析处拒绝）。</p>
+     *
+     * @param ruleId 规则标识（任务号）
+     * @param window 新的生效时间窗，不能为 null
+     */
+    public void updateExecutionWindow(String ruleId, ExecutionWindow window) {
+        SamplingRule rule = rules.get(ruleId);
+        if (rule == null || !rule.isActive()) {
+            return;
+        }
+        rule.updateExecutionWindow(window);
+        configVersion.incrementAndGet();
+        updatedAt = LocalDateTime.now();
+    }
+
+    /** 设备统一图片参数；尚无规则登记时为 null */
+    public FrameProfile getDeviceFrameProfile() {
+        return deviceFrameProfile;
     }
 
     /**

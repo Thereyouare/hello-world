@@ -14,26 +14,41 @@ import plus.fire.frame.modules.longconn.domain.stream.VideoSession;
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.util.Locale;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 【类职责】
  * 视频会话的流读取者：一个会话有且只有一个逻辑读取者线程，FFmpeg 抓帧器的创建、启动、读取与释放都约束在该线程内完成。
  *
- * <p>线程模型：读取线程持续调用 {@code grabImage()} 维持连接并解码最新帧，写入
- * {@link StreamBufferManager}；帧处理器不直接碰抓帧器，只通过缓冲取帧。
- * 这样断流由读取线程自己发现、自己释放资源，不存在跨线程去 close 正在使用的解码器。</p>
+ * <p>线程模型：读取线程持续调用 {@code grabImage()} 维持连接；抓到图像帧后，只有当存在待处理的
+ * {@link CaptureRequest} 时才把该帧转换成独立图片并交给请求方，没有抽帧请求时不执行 Java2D 转换、
+ * 不复制图像、不向缓冲区写入任何帧。帧处理器不直接碰抓帧器，只通过 {@link #captureFrame(long)} 提交请求。</p>
  *
- * <p>关闭路径：{@link #close()} 只置停止标记并中断读取线程，抓帧器由读取线程在 finally 里释放；
+ * <p>关闭路径：{@link #close()} 置停止标记、取消待处理请求并中断读取线程，抓帧器由读取线程在 finally 里释放；
  * 受流读取超时选项约束，阻塞读取会在超时后退出。</p>
  */
 @Slf4j
 public class StreamIngestion {
 
+    /**
+     * 单次按需图片转换失败的细分错误码；与读取线程退出区分，避免一次转换异常被误判为会话失效。
+     * 公开给 FrameProcessor 做失败分类：取图异常消息含该码时只算单帧失败，不失效会话。
+     */
+    public static final String CAPTURE_FAILED_CODE = "FRAME_CAPTURE_FAILED";
+
     private final VideoSession session;
-    private final StreamBufferManager bufferManager;
     private final CountDownLatch startLatch = new CountDownLatch(1);
+    private final AtomicLong frameSequence = new AtomicLong(0);
+    /** 同一时刻只保留一个待处理抽帧请求，后续请求在提交阶段快速失败。 */
+    private final AtomicReference<CaptureRequest> pendingCapture = new AtomicReference<>();
+    private final AtomicLong requestSeq = new AtomicLong(0);
 
     private volatile boolean closed;
     private volatile boolean running;
@@ -48,13 +63,13 @@ public class StreamIngestion {
 
     /**
      * 【方法职责】
-     * 绑定一个视频会话与其解码帧缓冲，构造流读取者；此时不启动线程、不创建抓帧器。
+     * 绑定一个视频会话，构造流读取者；此时不启动线程、不创建抓帧器。
      *
      * <p>【业务行为】
-     * 仅保存会话与缓冲引用，供后续 {@link #open()} 启动读取线程使用。
+     * 仅保存会话引用，供后续 {@link #open()} 启动读取线程使用。
      *
      * <p>【前置条件】
-     * 调用方必须提供非空的会话与缓冲管理器；本方法不校验。
+     * 调用方必须提供非空的会话；本方法不校验。
      *
      * <p>【后置条件】
      * 会话状态未被修改，读取线程与抓帧器尚未创建。
@@ -68,12 +83,10 @@ public class StreamIngestion {
      * <p>【能力边界】
      * 只做关联，不负责连接建立与资源释放。
      *
-     * @param session       所属视频会话，必填且非 null
-     * @param bufferManager 解码帧缓冲管理器，必填且非 null
+     * @param session 所属视频会话，必填且非 null
      */
-    public StreamIngestion(VideoSession session, StreamBufferManager bufferManager) {
+    public StreamIngestion(VideoSession session) {
         this.session = session;
-        this.bufferManager = bufferManager;
     }
 
     /**
@@ -88,8 +101,8 @@ public class StreamIngestion {
      * 调用方必须已经为该会话换取到流地址并构造好 {@link StreamInfo}；同一实例只应调用一次。
      *
      * <p>【后置条件】
-     * 成功时读取线程持续解码写入缓冲，会话状态已置为连接中/已连接、读取中；
-     * 失败时读取线程被请求关闭，会话保留失败原因，缓冲被清理。
+     * 成功时读取线程持续读取图像帧，会话状态已置为连接中/已连接、读取中；
+     * 失败时读取线程被请求关闭，会话保留失败原因。
      *
      * <p>【异常语义】
      * 等待超时抛出“视频会话建立超时”，等待被中断时恢复中断标记并抛出“视频会话建立被中断”，
@@ -100,7 +113,7 @@ public class StreamIngestion {
      * 外部交互：通过 javacv 建立视频流连接。消息与任务：无。文件及资源：创建一个守护线程；失败时触发读取线程释放抓帧器。
      *
      * <p>【能力边界】
-     * 本方法负责建连与启动读取线程，不负责取帧、算法调用与断流重连；重连决策由上层 RuntimeManager 完成。
+     * 本方法负责建连与启动读取线程，不负责按需图片生成、算法调用与断流重连；重连决策由上层 RuntimeManager 完成。
      *
      * @throws StreamConnectException 连接建立超时、被中断或读取线程启动失败时抛出
      */
@@ -130,19 +143,20 @@ public class StreamIngestion {
 
     /**
      * 【方法职责】
-     * 读取线程主循环：建立抓帧器并持续解码最新帧写入设备缓冲，直至被关闭或流中断。
+     * 读取线程主循环：建立抓帧器并持续读取图像帧，仅在存在抽帧请求时把该帧转换为独立图片交给请求方，直至被关闭或流中断。
      *
      * <p>【业务行为】
      * 先创建帧转换器与 FFmpeg 抓帧器、按流类型配置超时选项并启动；启动成功后把会话标记为已连接、读取中，
-     * 置成功标记并释放等待中的 {@link #open()}。随后循环读取图片帧，跳过无图像或转换失败的帧，
-     * 把每帧复制成独立 RGB 图片写入缓冲并刷新最近读取时间。读取结束或异常时记录错误原因，
-     * 在 finally 中释放抓帧器、更新会话读取状态并唤醒启动等待。
+     * 置成功标记并释放等待中的 {@link #open()}。随后循环调用 {@code grabImage()}：
+     * 读到图像帧后先刷新最近读取时间，再检查是否存在待处理请求；存在时认领请求、认领成功才执行
+     * Java2D 转换、复制为独立 RGB 图片并完成请求，认领失败或没有请求时不执行任何转换与复制。
+     * 读取结束或异常时记录错误原因，在 finally 中取消并失败未完成请求、释放抓帧器、更新会话读取状态并唤醒启动等待。
      *
      * <p>【前置条件】
      * 只能由 {@link #open()} 启动的读取线程执行；会话必须已带有可用的流地址与超时配置。
      *
      * <p>【后置条件】
-     * 无论正常结束还是异常退出，抓帧器与转换器都会被释放，读取线程标记停止，启动等待被唤醒；
+     * 无论正常结束还是异常退出，抓帧器与转换器都会被释放，待处理请求以失败结束，读取线程标记停止，启动等待被唤醒；
      * 启动失败时会话标记失败，非主动关闭的读取中断会话标记重连/断连。
      *
      * <p>【异常语义】
@@ -150,11 +164,11 @@ public class StreamIngestion {
      * 由 {@link #open()} 读取后转换为 {@link StreamConnectException}。
      *
      * <p>【副作用】
-     * 数据持久化：无。状态变化：修改会话连接状态、读取者状态与最近读取时间。
+     * 数据持久化：无。状态变化：修改会话连接状态、读取者状态与最近读取时间，推进待处理请求状态。
      * 外部交互：读取视频流并调用 javacv 解码。消息与任务：无。文件及资源：创建并最终释放帧转换器与抓帧器。
      *
      * <p>【能力边界】
-     * 本方法只负责维持读取连接并按帧写入缓冲，不做抽帧节拍、规则判断、落盘、算法调用与重连。
+     * 本方法只负责维持读取连接并按需处理抽帧请求，不做抽帧节拍、规则判断、落盘、算法调用与重连。
      */
     private void readLoop() {
         StreamInfo info = session.getStreamInfo();
@@ -169,6 +183,7 @@ public class StreamIngestion {
             running = true;
             startLatch.countDown();
             while (!closed) {
+                // 持续读取并推进解码状态，保持抓帧器与底层解码上下文处于同一读取线程内
                 Frame frame = grabber.grabImage();
                 if (frame == null) {
                     if (!closed) {
@@ -176,15 +191,13 @@ public class StreamIngestion {
                     }
                     break;
                 }
-                if (frame.image == null) {
-                    continue;
-                }
-                BufferedImage decoded = converter.convert(frame);
-                if (decoded == null) {
-                    continue;
-                }
-                bufferManager.offer(session.getDeviceCode(), copyToRgb(decoded), System.currentTimeMillis());
+                // 记录成功读取视频帧的时间
                 session.touchRead();
+                // 没有抽帧请求时只推进读取与解码，不执行 Java 图片转换与 RGB 复制
+                if (frame.image == null || pendingCapture.get() == null) {
+                    continue;
+                }
+                completePendingCapture(frame, System.currentTimeMillis());
             }
         } catch (Exception e) {
             lastError = brief(e);
@@ -193,6 +206,7 @@ public class StreamIngestion {
             }
         } finally {
             running = false;
+            failPendingCapture(lastError == null ? "流读取结束" : lastError);
             releaseGrabber();
             session.markReaderStopped();
             if (!startOk) {
@@ -202,6 +216,96 @@ public class StreamIngestion {
                 session.markDisconnected(lastError == null ? "流读取结束" : lastError);
             }
             startLatch.countDown();
+        }
+    }
+
+    /**
+     * 【方法职责】
+     * 读取线程处理一个待处理抽帧请求：认领请求，把当前帧转换为独立 RGB 图片并完成请求；转换失败时以失败结束请求。
+     *
+     * <p>【业务行为】
+     * 先读取 pendingCapture；没有请求、请求已不在 WAITING 状态或认领失败时直接返回，不执行任何图片处理。
+     * 认领成功后，用转换器把 Frame 转成 BufferedImage 并复制为独立 RGB 图片，按当前时刻计算接收时间与
+     * 图片生成时间、递增帧序号，构造 {@link BufferedFrame} 完成请求。转换结果为 null 时以“帧转换失败”结束请求。
+     * 请求完成由 {@link CaptureRequest#complete(BufferedFrame)} 的 CAS 决定，若等待方已超时放弃，则不保留该图片、也不交付。
+     * 任何异常只结束当前请求并清理待处理槽位，不向读取循环外抛出，避免因单次删转换失败中断流读取。
+     *
+     * <p>【前置条件】
+     * 调用方必须持有可用的图像帧且仅由读取线程调用；请求必须处于 WAITING，否则会被跳过。
+     *
+     * <p>【后置条件】
+     * 被认领的请求进入终态并完成其 Future；pendingCapture 在请求终态后被清理，保留其他请求不发生覆盖。
+     *
+     * <p>【异常语义】
+     * 内部捕获所有运行时异常，以失败状态结束请求，不修改会话连接状态、不停止读取线程。
+     *
+     * <p>【副作用】
+     * 数据持久化：无。状态变化：推进请求状态、清理待处理槽位。
+     * 外部交互：无。消息与任务：无。文件及资源：分配一张新的 RGB 图片并释放 Graphics2D 上下文。
+     *
+     * <p>【能力边界】
+     * 只处理单个请求的转换与完成，不做调度合并、落盘、算法调用与会话重建。
+     *
+     * @param frame 读取线程刚读到的图像帧，必填且非 null，image 非 null
+     * @param receivedMillis 读取线程收到该帧时的本机毫秒时间戳，用于记录图片新鲜度
+     */
+    private void completePendingCapture(Frame frame, long receivedMillis) {
+        CaptureRequest request = pendingCapture.get();
+        if (request == null || !request.tryClaim()) {
+            return;
+        }
+        try {
+            // 只在存在抽帧请求时进行 Java 图片转换，没有请求的帧不分配业务图片
+            BufferedImage decoded = converter.convert(frame);
+            if (decoded == null) {
+                request.fail(CAPTURE_FAILED_CODE + "：当前帧无法转换为图片");
+                return;
+            }
+            // 图片生成时间与接收时间分开记录：前者是本次业务图片生成时刻，便于区分图片新鲜度与生成耗时
+            long captureMillis = System.currentTimeMillis();
+            BufferedFrame result = new BufferedFrame(
+                    copyToRgb(decoded),
+                    frame.timestamp > 0 ? frame.timestamp : null,
+                    receivedMillis,
+                    captureMillis,
+                    frameSequence.incrementAndGet());
+            request.complete(result);
+        } catch (RuntimeException e) {
+            request.fail(CAPTURE_FAILED_CODE + "：图片生成失败：" + brief(e));
+        } finally {
+            pendingCapture.compareAndSet(request, null);
+        }
+    }
+
+    /**
+     * 【方法职责】
+     * 读取线程退出时结束尚未完成的抽帧请求，避免请求方一直等待到超时。
+     *
+     * <p>【业务行为】
+     * 取出 pendingCapture 并以“流读取中断”为原因失败该请求；已处于终态的请求不会被重复修改。
+     *
+     * <p>【前置条件】
+     * 在读取线程 finally 中调用，任意线程调用不会破坏终态幂等性。
+     *
+     * <p>【后置条件】
+     * pendingCapture 被清空，未完成的请求 Future 以失败完成。
+     *
+     * <p>【异常语义】
+     * 不抛出异常。
+     *
+     * <p>【副作用】
+     * 数据持久化：无。状态变化：请求进入失败状态、槽位清空。
+     * 外部交互：无。消息与任务：无。文件及资源：无。
+     *
+     * <p>【能力边界】
+     * 只清理待处理请求，不关闭请求方，不负责会话状态与重连。
+     *
+     * @param reason 失败原因描述，可为 null
+     */
+    private void failPendingCapture(String reason) {
+        CaptureRequest request = pendingCapture.getAndSet(null);
+        if (request != null) {
+            request.fail("流读取中断：" + (reason == null ? "读取线程已退出" : reason));
         }
     }
 
@@ -301,47 +405,75 @@ public class StreamIngestion {
 
     /**
      * 【方法职责】
-     * 从设备解码缓冲取最近一帧，供帧处理器执行一次抽帧。
+     * 提交一次按需抽帧请求，等待读取线程在下一帧到达时生成独立图片并返回。
      *
      * <p>【业务行为】
-     * 会话已关闭时直接抛出读取异常；否则等待缓冲返回最新帧。取帧为 null 时按读取线程是否已退出或存在错误原因
-     * 区分断流异常与等待超时异常。
+     * 先检查会话是否已关闭、读取线程是否仍在运行；然后在 pendingCapture 槽位为空时放入新请求等待；
+     * 槽位已有其他请求时立即抛出读异常，不做排队与覆盖。等待期间在 timeoutMs 内取得结果：
+     * 成功返回读取线程生成的图片；超时调用请求超时逻辑并清理槽位；读取线程退出、转换失败、取消与中断
+     * 都转换为对应的运行时异常。请求清理只清理自己放入的槽位，不误清后续请求。
      *
      * <p>【前置条件】
-     * 调用方需保证会话已通过 {@link #open()} 建立且未关闭；本方法自行检查关闭标记。
+     * 调用方需保证会话已通过 {@link #open()} 建立且未关闭；timeoutMs 非正时按 1 毫秒处理。
+     * 同一设备应只存在一个取图调用（由上层每设备互斥保证）。
      *
      * <p>【后置条件】
-     * 成功时返回缓冲中的独立帧引用，缓冲内容不变；失败时无状态修改。
+     * 成功时返回读取线程新生成的独立 RGB 图片；失败时请求进入终态、槽位清空，不修改会话连接状态。
      *
      * <p>【异常语义】
-     * 会话已关闭时抛出 {@link StreamReadException}；
-     * 取帧超时且读取线程仍在正常运行时抛出 {@link BufferUnavailableException}；
-     * 读取线程已退出或记录过错误时抛出带原因的 {@link StreamReadException}。以上均为运行时异常。
+     * 会话已关闭、读取线程不可用、已有请求占用等情况抛出 {@link StreamReadException}；
+     * 超时且读取线程仍在运行时抛出 {@link BufferUnavailableException}；
+     * 等待被中断时恢复中断标记并抛出 {@link StreamReadException}；
+     * 转换失败抛出 {@link StreamReadException}；取消时抛出 {@link CancellationException}。
      *
      * <p>【副作用】
-     * 数据持久化：无。状态变化：等待期间阻塞调用线程（超时由参数约束）。
-     * 外部交互：无。消息与任务：无。文件及资源：无。
+     * 数据持久化：无。状态变化：占用并释放待处理请求槽位、推进请求状态。
+     * 外部交互：无。消息与任务：无。文件及资源：等待期间阻塞调用线程，超时上界约等于 timeoutMs。
      *
      * <p>【能力边界】
-     * 只负责取帧与失败分类，不负责失效会话、触发重连，也不执行落盘与算法调用。
+     * 只负责提交请求、等待结果与失败分类，不负责会话失效、重连、落盘与算法调用。
      *
-     * @param timeoutMs 等待解码帧的最长毫秒数，透传给缓冲；非正值由缓冲收敛为 1 毫秒
-     * @return 缓冲中的最新解码帧，非 null
-     * @throws StreamReadException     会话已关闭或读取线程已中断/出错时抛出
+     * @param timeoutMs 等待按需图片生成的最长毫秒数
+     * @return 读取线程针对本次请求生成的独立图片，非 null
+     * @throws StreamReadException        会话关闭、读取中断、已有请求或转换失败时抛出
      * @throws BufferUnavailableException 等待超时且读取线程仍在运行时抛出
      */
-    public BufferedFrame grabFrame(long timeoutMs) {
+    public BufferedFrame captureFrame(long timeoutMs) {
         if (closed) {
             throw new StreamReadException("视频会话已关闭");
         }
-        BufferedFrame frame = bufferManager.awaitLatest(session.getDeviceCode(), timeoutMs);
-        if (frame == null) {
-            if (!running || lastError != null) {
-                throw new StreamReadException("流读取中断：" + (lastError == null ? "读取线程已退出" : lastError));
-            }
-            throw new BufferUnavailableException("等待解码帧超时");
+        if (!running || (lastError != null && !session.isConnected())) {
+            // 只有会话已不可用时才判读取中断；单次图片转换失败不停止读取线程，后续请求仍可继续提交
+            throw new StreamReadException("流读取中断：" + (lastError == null ? "读取线程已退出" : lastError));
         }
-        return frame;
+        long effectiveTimeoutMs = Math.max(1L, timeoutMs);
+        CaptureRequest request = new CaptureRequest(
+                session.getSessionId() + "-" + requestSeq.incrementAndGet(),
+                System.nanoTime(),
+                effectiveTimeoutMs,
+                pendingCapture);
+        if (!pendingCapture.compareAndSet(null, request)) {
+            throw new StreamReadException("已有待处理的抽帧请求");
+        }
+        CompletableFuture<BufferedFrame> future = request.getFuture();
+        try {
+            return future.get(effectiveTimeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            request.timeout(effectiveTimeoutMs);
+            throw new BufferUnavailableException("等待按需抽帧超时：" + effectiveTimeoutMs + "ms");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            request.cancel("等待抽帧被中断");
+            throw new StreamReadException("等待抽帧被中断");
+        } catch (CancellationException e) {
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            // 读取线程已退出导致的失败走 STREAM_READ_FAILED，由上层失效会话；单次转换失败另有错误码
+            throw new StreamReadException("按需抽帧失败：" + (cause == null ? brief(e) : brief(cause)), cause);
+        } finally {
+            pendingCapture.compareAndSet(request, null);
+        }
     }
 
     /**
@@ -364,7 +496,7 @@ public class StreamIngestion {
      * 数据持久化：无。状态变化：无。外部交互：无。消息与任务：无。文件及资源：无。
      *
      * <p>【能力边界】
-     * 只反映线程与关闭标记，不检查会话连接状态，也不保证缓冲中已有帧。
+     * 只反映线程与关闭标记，不检查会话连接状态，也不保证当前有待处理请求。
      *
      * @return 读取线程在运行且未关闭时为 true，否则为 false
      */
@@ -430,24 +562,24 @@ public class StreamIngestion {
 
     /**
      * 【方法职责】
-     * 请求关闭读取者：置停止标记、中断读取线程并清理该设备缓冲。
+     * 请求关闭读取者：置停止标记、取消待处理抽帧请求并中断读取线程。
      *
      * <p>【业务行为】
-     * 置关闭与停止运行标记；读取线程存在且不是当前线程时中断它并最多等待 2 秒收尾，
-     * 不直接操作抓帧器（抓帧器由读取线程在 finally 释放）；最后清理设备解码缓冲。
+     * 置关闭与停止运行标记；以取消状态结束当前待处理的抽帧请求，避免请求方继续等待；
+     * 读取线程存在且不是当前线程时中断它并最多等待 2 秒收尾，不直接操作抓帧器（抓帧器由读取线程在 finally 释放）。
      *
      * <p>【前置条件】
-     * 任意线程可调用，且可重复调用；若在读取线程内部调用，则只置标记不自我中断与等待。
+     * 任意线程可调用，且可重复调用；若在读取线程内部调用，则只置标记、取消请求，不自我中断与等待。
      *
      * <p>【后置条件】
-     * 关闭标记生效，读取线程被请求退出并大概率已完成收尾；设备缓冲被清空；
+     * 关闭标记生效，待处理请求进入终态，读取线程被请求退出并大概率已完成收尾；
      * 抓帧器是否已释放取决于读取线程能否在 2 秒内完成收尾。
      *
      * <p>【异常语义】
      * 等待收尾被中断时恢复当前线程中断标记，不抛出异常。
      *
      * <p>【副作用】
-     * 数据持久化：无。状态变化：设置关闭标记与运行标记、清空设备缓冲。
+     * 数据持久化：无。状态变化：设置关闭标记与运行标记、取消待处理请求。
      * 外部交互：无（不直接操作抓帧器）。消息与任务：无。
      * 文件及资源：中断读取线程，可能触发读取线程释放解码资源；最多阻塞调用线程 2 秒。
      *
@@ -457,6 +589,10 @@ public class StreamIngestion {
     public void close() {
         closed = true;
         running = false;
+        CaptureRequest request = pendingCapture.getAndSet(null);
+        if (request != null) {
+            request.cancel("视频会话已关闭");
+        }
         Thread thread = readerThread;
         if (thread != null && thread != Thread.currentThread()) {
             thread.interrupt();
@@ -466,7 +602,6 @@ public class StreamIngestion {
                 Thread.currentThread().interrupt();
             }
         }
-        bufferManager.clear(session.getDeviceCode());
     }
 
     /**
@@ -497,17 +632,6 @@ public class StreamIngestion {
      * @return 独立的 RGB 图片副本，非 null
      */
     private static BufferedImage copyToRgb(BufferedImage source) {
-        if (source.getType() == BufferedImage.TYPE_INT_RGB) {
-            // 转换器返回的图片会被复用，必须复制后才能交给缓冲
-            BufferedImage copy = new BufferedImage(source.getWidth(), source.getHeight(), BufferedImage.TYPE_INT_RGB);
-            Graphics2D g = copy.createGraphics();
-            try {
-                g.drawImage(source, 0, 0, null);
-            } finally {
-                g.dispose();
-            }
-            return copy;
-        }
         BufferedImage copy = new BufferedImage(source.getWidth(), source.getHeight(), BufferedImage.TYPE_INT_RGB);
         Graphics2D g = copy.createGraphics();
         try {

@@ -81,6 +81,10 @@ public class FrameProperties {
         private Long stopCheckIntervalMs;
         /** 到达记录/节拍提交的待处理队列上限。必填 */
         private Integer queueCapacity;
+        /** 算法分发线程池大小；不配置时沿用 poolSize（抽帧与算法调用分开排队，避免慢算法拖住取图） */
+        private Integer dispatchPoolSize;
+        /** 算法分发待处理队列上限；不配置时沿用 queueCapacity */
+        private Integer dispatchQueueCapacity;
     }
 
     /**

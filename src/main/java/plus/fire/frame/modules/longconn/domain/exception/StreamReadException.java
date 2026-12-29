@@ -67,4 +67,36 @@ public class StreamReadException extends CollectionException {
     public StreamReadException(String message, Throwable cause) {
         super("STREAM_READ_FAILED", message, true, cause);
     }
+
+    /**
+     * 【方法职责】
+     * 构造可显式指定错误码与可重试标记的流读取异常。
+     *
+     * <p>【业务行为】
+     * 调用父类构造保存错误码、失败描述、可重试标记与原始原因；用于图片生成失败等
+     * 不足以判定会话失效的细分错误（例如 {@code FRAME_CAPTURE_FAILED}），避免与读取线程退出混为一类。</p>
+     *
+     * <p>【前置条件】
+     * 调用方提供错误码、失败原因描述与原始异常；本构造不校验非空。</p>
+     *
+     * <p>【后置条件】
+     * 异常按入参携带 errorCode、message、retryable 与 cause。</p>
+     *
+     * <p>【异常语义】
+     * 构造本身不抛出业务异常。</p>
+     *
+     * <p>【副作用】
+     * 无。</p>
+     *
+     * <p>【能力边界】
+     * 只保存错误语义与原始原因，不负责读取线程控制或会话重建。</p>
+     *
+     * @param errorCode 错误码标识，必填但本构造不做非空校验
+     * @param message   失败原因描述，可为 null
+     * @param retryable 是否允许上层重试，由调用方按失败性质指定
+     * @param cause     触发本异常的原始异常，可为 null
+     */
+    public StreamReadException(String errorCode, String message, boolean retryable, Throwable cause) {
+        super(errorCode, message, retryable, cause);
+    }
 }

@@ -35,13 +35,12 @@ public class VideoSessionManager {
 
     private final StreamAddressService streamAddressService;
     private final CallLogService callLogService;
-    private final StreamBufferManager bufferManager;
     private final ConcurrentHashMap<String, ManagedSession> sessions = new ConcurrentHashMap<>();
     private final AtomicInteger sessionSeq = new AtomicInteger(0);
 
     /**
      * 【方法职责】
-     * 注入视频会话管理器所需的取址、调用流水与帧缓冲依赖。
+     * 注入视频会话管理器所需的取址与调用流水依赖。
      *
      * <p>【业务行为】
      * 仅保存依赖引用，构造阶段不建立会话、不访问外部服务。
@@ -63,14 +62,11 @@ public class VideoSessionManager {
      *
      * @param streamAddressService 流地址服务，必填且非 null
      * @param callLogService       接口调用流水服务，必填且非 null
-     * @param bufferManager        解码帧缓冲管理器，必填且非 null
      */
     public VideoSessionManager(StreamAddressService streamAddressService,
-                               CallLogService callLogService,
-                               StreamBufferManager bufferManager) {
+                               CallLogService callLogService) {
         this.streamAddressService = streamAddressService;
         this.callLogService = callLogService;
-        this.bufferManager = bufferManager;
     }
 
     /**
@@ -129,7 +125,7 @@ public class VideoSessionManager {
         int generation = runtime.nextConnectionGeneration();
         VideoSession session = new VideoSession(deviceCode + "-" + generation + "-" + sessionSeq.incrementAndGet(),
                 deviceCode, info, generation);
-        StreamIngestion ingestion = new StreamIngestion(session, bufferManager);
+        StreamIngestion ingestion = new StreamIngestion(session);
         try {
             ingestion.open();
         } catch (RuntimeException e) {
@@ -168,7 +164,7 @@ public class VideoSessionManager {
      * 数据持久化：无。状态变化：无。外部交互：无。消息与任务：无。文件及资源：无。
      *
      * <p>【能力边界】
-     * 只做状态判断，不触发连接或重连，也不保证缓冲中已有可取的帧。
+     * 只做状态判断，不触发连接或重连，也不保证读取线程下一次会立即收到可转换的图像帧。
      *
      * @param deviceCode 设备编码，可为 null；为 null 时返回 false
      * @return 存在已连接且读取者运行中的会话时为 true，否则为 false
@@ -274,13 +270,13 @@ public class VideoSessionManager {
      *
      * <p>【业务行为】
      * 只有当设备当前登记的会话代次与入参一致时才移除该会话，移除成功后关闭读取者、
-     * 标记会话关闭并清空设备解码缓冲；代次不匹配（例如迟到的旧连接事件）时不做任何操作。
+     * 标记会话关闭；代次不匹配（例如迟到的旧连接事件）时不做任何操作。
      *
      * <p>【前置条件】
      * 调用方需提供设备编码与期望失效的连接代次；本方法自行比对代次并保证只移除匹配项。
      *
      * <p>【后置条件】
-     * 代次匹配且移除成功时设备槽位被清空、会话关闭、读取者被请求关闭、缓冲被清理；
+     * 代次匹配且移除成功时设备槽位被清空、会话关闭、读取者被请求关闭；
      * 未匹配或未移除时状态保持不变。
      *
      * <p>【异常语义】
@@ -288,7 +284,7 @@ public class VideoSessionManager {
      *
      * <p>【副作用】
      * 数据持久化：无。状态变化：移除会话登记、标记会话关闭、设置读取者关闭标记。
-     * 外部交互：无。消息与任务：无。文件及资源：中断读取线程并触发其释放解码资源、清理帧缓冲。
+     * 外部交互：无。消息与任务：无。文件及资源：中断读取线程并触发其释放解码资源。
      *
      * <p>【能力边界】
      * 只负责失效并关闭会话，不负责触发重连与连接失败计数。
@@ -304,7 +300,6 @@ public class VideoSessionManager {
         if (sessions.remove(deviceCode, managed)) {
             managed.ingestion().close();
             managed.session().markClosed();
-            bufferManager.clear(deviceCode);
             log.info("长连接视频会话失效关闭 deviceCode={} generation={}", deviceCode, generation);
         }
     }
@@ -314,20 +309,20 @@ public class VideoSessionManager {
      * 关闭并移除指定设备的视频会话，用于规则清空或控制面点对点关闭会话。
      *
      * <p>【业务行为】
-     * 设备编码为空或未登记会话时返回 false；否则移除登记项、关闭读取者、标记会话关闭并清空设备缓冲，返回 true。
+     * 设备编码为空或未登记会话时返回 false；否则移除登记项、关闭读取者、标记会话关闭，返回 true。
      *
      * <p>【前置条件】
      * 无额外调用前置条件；传入空编码按无会话处理。
      *
      * <p>【后置条件】
-     * 返回 true 时设备槽位为空、读取者被请求关闭、会话标记关闭、缓冲被清理；返回 false 时无状态变化。
+     * 返回 true 时设备槽位为空、读取者被请求关闭、会话标记关闭；返回 false 时无状态变化。
      *
      * <p>【异常语义】
      * 不抛出异常。
      *
      * <p>【副作用】
      * 数据持久化：无。状态变化：移除会话登记、标记会话关闭、设置读取者关闭标记。
-     * 外部交互：无。消息与任务：无。文件及资源：中断读取线程并触发其释放解码资源、清理帧缓冲。
+     * 外部交互：无。消息与任务：无。文件及资源：中断读取线程并触发其释放解码资源。
      *
      * <p>【能力边界】
      * 只关闭会话，不负责移除设备规则或运行实例；也不负责重连决策。
@@ -345,7 +340,6 @@ public class VideoSessionManager {
         }
         managed.ingestion().close();
         managed.session().markClosed();
-        bufferManager.clear(deviceCode);
         return true;
     }
 
@@ -367,7 +361,7 @@ public class VideoSessionManager {
      *
      * <p>【副作用】
      * 数据持久化：无。状态变化：逐个移除会话并标记关闭。
-     * 外部交互：无。消息与任务：无。文件及资源：逐个中断读取线程、释放解码资源并清理帧缓冲。
+     * 外部交互：无。消息与任务：无。文件及资源：逐个中断读取线程并释放解码资源。
      *
      * <p>【能力边界】
      * 只关闭会话，不负责运行实例、规则与调度线程的停止。

@@ -14,8 +14,8 @@ import plus.fire.frame.modules.capture.domain.entity.FrameTask;
 import plus.fire.frame.modules.capture.service.TaskStateService;
 import plus.fire.frame.modules.longconn.domain.runtime.DeviceRuntime;
 import plus.fire.frame.modules.longconn.domain.runtime.RuntimeStatus;
+import plus.fire.frame.modules.longconn.domain.sampling.ExecutionWindow;
 import plus.fire.frame.modules.longconn.domain.sampling.SamplingRule;
-import plus.fire.frame.modules.node.domain.NodeRuntime;
 import plus.fire.frame.modules.node.service.NodeIdentityHolder;
 
 import java.time.Duration;
@@ -47,7 +47,6 @@ public class RuntimeManager {
     private final FrameProperties properties;
     private final TaskStateService taskState;
     private final AiInvokeService aiInvokeService;
-    private final NodeRuntime nodeRuntime;
     private final NodeIdentityHolder identity;
     private final LongConnectionFailureNotifier failureNotifier;
     private final RuntimeRegistry registry;
@@ -82,7 +81,6 @@ public class RuntimeManager {
      * @param properties       帧服务配置，必填且非 null；提供长连接线程池与重连/退避参数
      * @param taskState        任务状态服务，必填且非 null；用于加载任务与回写任务状态
      * @param aiInvokeService  算法调用服务，必填且非 null；用于解析任务算法清单
-     * @param nodeRuntime      节点运行态，必填且非 null；提供启动时间基准给规则
      * @param identity         节点身份持有者，必填且非 null；提供节点名用于状态回写
      * @param failureNotifier  长连接失败通知器，必填且非 null；用于失败收口后通知控制面
      * @param registry         运行实例索引，必填且非 null
@@ -91,7 +89,6 @@ public class RuntimeManager {
     public RuntimeManager(FrameProperties properties,
                           TaskStateService taskState,
                           AiInvokeService aiInvokeService,
-                          NodeRuntime nodeRuntime,
                           NodeIdentityHolder identity,
                           LongConnectionFailureNotifier failureNotifier,
                           RuntimeRegistry registry,
@@ -99,7 +96,6 @@ public class RuntimeManager {
         this.properties = properties;
         this.taskState = taskState;
         this.aiInvokeService = aiInvokeService;
-        this.nodeRuntime = nodeRuntime;
         this.identity = identity;
         this.failureNotifier = failureNotifier;
         this.registry = registry;
@@ -313,10 +309,11 @@ public class RuntimeManager {
      *
      * <p>【业务行为】
      * 按任务号加载任务行，不存在则忽略；任务已是终态则忽略；尝试把任务标记为执行中，被其他节点抢先则忽略。
-     * 依次校验抽帧间隔、重建间隔、连接与读取超时均为正数，不合法则失败收口并返回。
+     * 依次校验抽帧间隔、重建间隔、连接与读取超时均为正数，并解析生效时段（time_start，空/空白视为全天，
+     * 解析失败按配置校验失败收口），不合法则失败收口并返回。
      * 解析算法清单后构造采样规则，在同一设备的实例创建或规则登记中用原子计算完成：
      * 实例不存在或已关闭时新建实例并登记规则，否则向既有计划追加规则；被替换的旧规则置为停用，
-     * 失败的既有实例重新置为等待连接。
+     * 失败的既有实例重新置为等待连接；同一设备策略图片参数不一致时登记失败，任务收口为失败。
      *
      * <p>【前置条件】
      * 由到达线程池调用；信封需带有任务号，任务行已由控制面写入且参数完整。
@@ -370,30 +367,43 @@ public class RuntimeManager {
             failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：连接/读取超时缺失或非法");
             return;
         }
+        // 生效时段在登记前解析：非法配置的任务不进规则，直接失败收口（空/空白 = 全天）
+        ExecutionWindow executionWindow;
+        try {
+            executionWindow = ExecutionWindow.parse(task.getTimeStart());
+        } catch (IllegalArgumentException e) {
+            failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：" + e.getMessage());
+            return;
+        }
         List<AlgorithmSpec> algorithms = aiInvokeService.parseAlgorithms(task.getAlgoJson());
-        SamplingRule rule = new SamplingRule(task, envelope, algorithms, interval, rebuild,
-                nodeRuntime.startedAt());
+        SamplingRule rule = new SamplingRule(task, envelope, algorithms, interval, rebuild, executionWindow);
         String deviceCode = task.getDeviceCode();
-        // 同一设备的实例创建/规则登记放进 compute，避免并发到达时丢规则（任务增量加规则）
-        registry.asMap().compute(deviceCode, (key, existing) -> {
-            if (existing == null || existing.isClosed()) {
-                DeviceRuntime created = new DeviceRuntime(key);
-                SamplingRule replaced = created.getPlan().putRule(rule);
+        try {
+            // 同一设备的实例创建/规则登记放进 compute，避免并发到达时丢规则（任务增量加规则）
+            registry.asMap().compute(deviceCode, (key, existing) -> {
+                if (existing == null || existing.isClosed()) {
+                    DeviceRuntime created = new DeviceRuntime(key);
+                    SamplingRule replaced = created.getPlan().putRule(rule);
+                    if (replaced != null) {
+                        replaced.deactivate();
+                    }
+                    created.markWaitingConnection();
+                    return created;
+                }
+                SamplingRule replaced = existing.getPlan().putRule(rule);
                 if (replaced != null) {
                     replaced.deactivate();
                 }
-                created.markWaitingConnection();
-                return created;
-            }
-            SamplingRule replaced = existing.getPlan().putRule(rule);
-            if (replaced != null) {
-                replaced.deactivate();
-            }
-            if (existing.getStatus() == RuntimeStatus.FAILED) {
-                existing.markWaitingConnection();
-            }
-            return existing;
-        });
+                if (existing.getStatus() == RuntimeStatus.FAILED) {
+                    existing.markWaitingConnection();
+                }
+                return existing;
+            });
+        } catch (IllegalArgumentException e) {
+            // 设备图片参数不一致等计划级校验失败：registry 未变化，任务失败收口
+            failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：" + e.getMessage());
+            return;
+        }
         log.info("长连接任务到达 deviceCode={} taskNo={} intervalSeconds={} rebuildIntervalSeconds={} algorithms={}",
                 deviceCode, taskNo, interval, rebuild, algorithms.size());
     }

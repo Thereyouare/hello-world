@@ -6,22 +6,25 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import plus.fire.frame.config.properties.FrameProperties;
 import plus.fire.frame.modules.longconn.domain.runtime.DeviceRuntime;
-import plus.fire.frame.modules.longconn.domain.sampling.FrameExecution;
 import plus.fire.frame.modules.longconn.domain.sampling.SamplingRule;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 【类职责】
- * 设备采样调度器：按固定 tick 扫描各设备，挑出到期规则并合并成一次取图。
+ * 设备采样调度器：按固定 tick 扫描各设备，挑出到期规则并按需合并成一次取图批次。
  *
  * <p>调度线程只做内存判断与投递，不做网络、解码、存图与算法 IO：
- * 连接建立投递给协调器工作池，停止检测投递为维护任务，帧执行投递给协调器。
- * 同一设备已有在途执行时本轮不推进规则，避免慢执行把后续节拍挤丢。</p>
+ * 连接建立投递给协调器抽帧池，停止检测投递为维护任务，到期规则交给协调器按设备合并成批次。
+ * 到期判定由规则自判（生效时段门控 + 节拍到点即出拍），是否立即取图由协调器按批次占用情况决定，
+ * 设备已有在途批次时请求先排队等待下一批，不再像旧模型那样整轮跳过。</p>
  *
  * <p>能力边界：不直接取帧、不建立会话、不落盘、不调用算法，也不判定任务终态；这些分别委托给会话管理、
  * 运行管理、帧处理器与协调器。</p>
@@ -197,77 +200,75 @@ public class DeviceSamplingScheduler {
 
     /**
      * 【方法职责】
-     * 执行一轮全部设备的采样扫描：按间隔投递停止检测、按需投递连接建立、对到期规则合并派发帧执行。
+     * 执行一轮全部设备的采样扫描：按间隔投递停止检测、按需投递连接建立、对到期规则合并提交按需抽帧。
      *
      * <p>【业务行为】
-     * 遍历当前运行实例快照，跳过已停止、已关闭或计划为空的实例；按配置的停止检测间隔触发展示维护任务；
-     * 设备已有在途执行时本轮不再推进；未连接时仅在满足重连时机判断时提交连接任务，并继续处理下一设备；
-     * 已连接时收集下一触发时间不晚于当前时间的生效规则，无到期规则则跳过；
-     * 有到期规则时先推进其下一触发时间与最后调度时间，再按计划与到期规则创建一次帧执行，
-     * 写入当前连接代次后投递给协调器。
+     * 遍历当前运行实例快照，跳过已停止、已关闭或计划为空的实例；按配置的停止检测间隔触发维护任务；
+     * 未连接时仅在满足重连时机判断时提交连接任务，并继续处理下一设备；已连接时按业务时区判定到期规则：
+     * 生效时段不满足的规则本轮静默跳过（不推进节拍），到点规则先推进下一触发时间，
+     * 再连同设备开放批次一起交给协调器合并，由协调器决定本批是否立即取图。
      *
      * <p>【前置条件】
      * 由调度线程调用；要求运行实例索引、协调器与会话管理器处于可用状态。
      *
      * <p>【后置条件】
-     * 到期规则的下一触发时间被推进到当前时间之后；到期规则合并成一次执行并已尝试投递；
-     * 设备忙、未连接或无到期规则时本轮不发生规则推进与帧派发。
+     * 到期规则的下一触发时间被推进到当前时间之后；到期规则已交给协调器合并；
+     * 未连接或无到期规则时本轮不发生规则推进与批次提交。
      *
      * <p>【异常语义】
      * 本方法不主动捕获异常，单轮中的运行时异常由调度循环捕获并记错误日志。
      *
      * <p>【副作用】
-     * 数据持久化：无直接持久化（帧执行与停止检测的持久化由下游完成）。
+     * 数据持久化：无直接持久化（批次执行与停止检测的持久化由下游完成）。
      * 状态变化：更新规则最后调度时间与下一触发时间，更新设备最后停止检测时间。
-     * 外部交互：通过协调器提交连接、维护与帧执行任务。消息与任务：向工作池投递任务。
+     * 外部交互：通过协调器提交连接、维护与批次任务。消息与任务：向工作池投递任务。
      * 文件及资源：无直接资源操作。
      *
      * <p>【能力边界】
-     * 本方法只做内存判断与投递，不连接流、不取帧、不落盘、不调用算法，也不等待任务完成。
+     * 本方法只做内存判断与投递，不连接流、不取帧、不落盘、不调用算法，也不等待批次完成。
      */
     void tickAll() {
         for (DeviceRuntime runtime : registry.all()) {
             if (stopping || runtime.isClosed() || runtime.getPlan().isEmpty()) {
                 continue;
             }
-            LocalDateTime now = LocalDateTime.now();
+            // 每设备采样一次时钟：节拍推进与批次对齐用同一时刻，避免轮内漂移
+            Instant now = Instant.now();
+            LocalDateTime nowLocal = LocalDateTime.ofInstant(now, ZoneId.systemDefault());
             long checkMs = Math.max(1000L, properties.getLongConnection().getStopCheckIntervalMs());
             LocalDateTime lastCheck = runtime.getLastStopCheckAt();
-            if (lastCheck == null || Duration.between(lastCheck, now).toMillis() >= checkMs) {
-                runtime.setLastStopCheckAt(now);
+            if (lastCheck == null || Duration.between(lastCheck, nowLocal).toMillis() >= checkMs) {
+                runtime.setLastStopCheckAt(nowLocal);
                 coordinator.submitMaintenance(runtime.getDeviceCode(),
                         () -> runtimeManager.removeTerminalRules(runtime));
             }
             if (runtime.isClosed() || runtime.getPlan().isEmpty()) {
                 continue;
             }
-            // 同一设备已有在途执行时本轮不推进规则：下一 tick 仍能按过期触发继续派发
-            if (coordinator.isDeviceBusy(runtime.getDeviceCode())) {
-                continue;
-            }
             if (!sessionManager.isConnected(runtime.getDeviceCode())) {
-                if (runtimeManager.shouldAttemptConnect(runtime, now)) {
+                if (runtimeManager.shouldAttemptConnect(runtime, nowLocal)) {
                     coordinator.submitConnect(runtime.getDeviceCode());
                 }
                 continue;
             }
+            ZonedDateTime nowBiz = now.atZone(ZoneId.systemDefault());
             List<SamplingRule> due = new ArrayList<>();
             for (SamplingRule rule : runtime.getPlan().activeRules()) {
-                if (!rule.getNextTriggerAt().isAfter(now)) {
+                // canExecute 自带生效时段门控与节拍补齐：时段外静默跳过，到点即出拍
+                if (rule.canExecute(nowBiz)) {
                     due.add(rule);
                 }
             }
             if (due.isEmpty()) {
+                // 无到期规则也要提交一次：抽帧队列满退回等待的批次由协调器借此每 tick 重试认领
+                coordinator.submitRequests(runtime, List.of(), now);
                 continue;
             }
-            // 先推进规则的下一触发时间再派发：执行失败不补跑，由控制面决定是否重新生成任务
+            // 先推进规则的下一触发时间再提交：执行失败不补跑，由控制面决定是否重新生成任务
             for (SamplingRule rule : due) {
-                rule.setLastScheduledAt(now);
-                rule.advancePast(now);
+                rule.markScheduled(now);
             }
-            FrameExecution execution = FrameExecution.create(runtime.getPlan(), due, now);
-            execution.setSessionGeneration(sessionManager.currentGeneration(runtime.getDeviceCode()));
-            coordinator.submit(execution);
+            coordinator.submitRequests(runtime, due, now);
         }
     }
 }
