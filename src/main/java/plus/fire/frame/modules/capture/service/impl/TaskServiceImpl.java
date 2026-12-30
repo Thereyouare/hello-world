@@ -20,6 +20,7 @@ import plus.fire.frame.modules.ai.model.AiTaskContext;
 import plus.fire.frame.modules.ai.model.AlgorithmSpec;
 import plus.fire.frame.common.contract.TaskEnvelope;
 import plus.fire.frame.modules.ai.service.AiInvokeService;
+import plus.fire.frame.modules.node.service.HeartbeatService;
 import plus.fire.frame.modules.node.service.NodeIdentityHolder;
 import plus.fire.frame.modules.node.domain.NodeRuntime;
 import plus.fire.frame.modules.node.service.SelfProtection;
@@ -50,12 +51,12 @@ import javax.imageio.ImageIO;
  * <h2>业务流程（{@link #execute}）</h2>
  * <pre>
  *  ① 取任务行      b_frame_task（由控制面写入，抽帧策略/算法清单/超时全部是快照）
- *  ② 抢占执行权    markRunning：status=2、begin_time=now、node_name=本节点
+ *  ② 抢占执行权    markRunning：status=2、begin_time=now、node_id=本节点主键
  *  ③ 取图          按 task_type 二选一：拉流抽帧（grab）/ 复用历史图（reuse）
  *  ④ 落盘          {root}/yyyy/MM/dd/{deviceCode}/{taskNo}_{frameNo}.jpg，每帧一行 b_frame_grab_record
  *  ⑤ 调算法        委托 AiInvokeService：每帧 × 每个算法各落一行 b_ai_call_log；b_frame_grab_record 只回填主算法
  *  ⑥ 收口          markFinished：成功写 3、失败写 4，end_time/cost_ms/fail_reason 一起落
- *  ⑦ 交给上层      返回 TaskOutcome，由 TaskConsumerRunner 写 b_mq_message 并发 K2
+ *  ⑦ 交给上层      返回 TaskOutcome，由 TaskConsumerRunner 写 b_mq_message；识别结果回调在 ⑤ 内已发
  * </pre>
  *
  * <p>任务级幂等判断不在这里：重复投递的准入由消息行上的原子领取负责
@@ -63,8 +64,8 @@ import javax.imageio.ImageIO;
  *
  * <h2>三条不可动摇的口径</h2>
  * <ol>
- *   <li><b>先写库、后通知</b>：本类返回前 b_frame_task 必须是终态，K2 由调用方在本方法返回后才发。
- *       控制面收到"完成"时去查库，看到的一定是终态而不是"执行中"。</li>
+ *   <li><b>先写库、后通知</b>：本类返回前 b_frame_task 必须是终态；算法识别成功后的回调信封
+ *       在识别链路内发出（同样晚于识别结论落库）。控制面收到"完成"时去查库，看到的一定是终态。</li>
  *   <li><b>执行端只写 2/4/5</b>：执行中(2)、已失败(4)、已跳过(5)。状态 3（已完成）按控制面口径回写，
  *       但节点无权自行判定"这个任务整体算不算完成"——控制面才是任务的生命周期主人。</li>
  *   <li><b>算法失败不算任务失败</b>：算法是"附加识别"，失败了记进 b_ai_call_log，
@@ -93,6 +94,8 @@ public class TaskServiceImpl implements TaskService {
     private final SelfProtection selfProtection;
     private final NodeRuntime nodeRuntime;
     private final NodeIdentityHolder identity;
+    /** 节点主键真源（b_frame_node.id）：任务行 node_id 回填与消息行归属都按它写 */
+    private final HeartbeatService heartbeatService;
     private final FrameProperties properties;
     /** 自管流地址的入口（缓存 + 取址）；开关关闭时完全不参与，走任务快照的回滚路径 */
     private final StreamAddressService streamAddressService;
@@ -105,6 +108,7 @@ public class TaskServiceImpl implements TaskService {
                            SelfProtection selfProtection,
                            NodeRuntime nodeRuntime,
                            NodeIdentityHolder identity,
+                           HeartbeatService heartbeatService,
                            FrameProperties properties,
                            StreamAddressService streamAddressService) {
         this.taskState = taskState;
@@ -115,6 +119,7 @@ public class TaskServiceImpl implements TaskService {
         this.selfProtection = selfProtection;
         this.nodeRuntime = nodeRuntime;
         this.identity = identity;
+        this.heartbeatService = heartbeatService;
         this.properties = properties;
         this.streamAddressService = streamAddressService;
     }
@@ -135,15 +140,15 @@ public class TaskServiceImpl implements TaskService {
      *
      * <p>【后置条件】
      * 1. 正常返回：b_frame_task 已写成终态（成功 3 / 失败 4，markFinished 一次写完——两态同一 SQL、
-     *    列集合相同，差别只在 status 与 fail_reason）；K2 由调用方在本方法返回后才发，
-     *    控制面收到消息时库里的 status 已是终态；
+     *    列集合相同，差别只在 status 与 fail_reason）；识别结论的回调信封在识别链路内已发，
+     *    控制面收到回调时库里的 ai_* 列已落定；
      * 2. 提前返回（跳过）：任务行不存在时不写任何行；被抢占时不回写（终态由对方写）；
      * 3. 写库异常逃逸路径（见异常语义第 2 条）：任务行可能停留在执行中(2)。</p>
      *
      * <p>【异常语义】
      * 1. 抽帧/复用链：FrameException 按失败码透传转成失败结果，未预期异常兜底为码 6，均不外抛；
      * 2. 登记与收口写库失败（b_frame_grab_record / b_ai_call_log / markFinished）会向上抛出，
-     *    由调用方 handle 捕获后记消息失败并发 K2——"不抛给消费线程"由上层兜底实现，非本方法能力；
+     *    由调用方 handle 捕获后记消息失败——"不抛给消费线程"由上层兜底实现，非本方法能力；
      * 3. 调用日志（b_frame_call_log）写失败只记日志不影响流程（旁证表）。</p>
      *
      * <p>【副作用】
@@ -151,7 +156,7 @@ public class TaskServiceImpl implements TaskService {
      *    b_frame_task 状态列（markRunning / markFinished）；b_frame_call_log 经 writeCall 写入；
      * 2. 状态变化：SelfProtection 连续失败计数（达到任务快照阈值触发本地熔断）；
      * 3. 文件：图片落盘（经 persist）；
-     * 4. 消息与任务：b_mq_message 更新与 K2 发送由调用方完成，不在本方法。</p>
+     * 4. 消息与任务：b_mq_message 更新由调用方完成，不在本方法；任务闭环不发 Kafka 消息。</p>
      *
      * <p>【能力边界】不做消息领取与位点提交（消费者层）；抽帧失败不重投（失败码交控制面决策）；
      * 算法失败不判任务失败（只记 b_ai_call_log）；不判"任务整体算不算完成"（控制面是生命周期主人）。</p>
@@ -201,7 +206,7 @@ public class TaskServiceImpl implements TaskService {
                     FrameConstants.failReason(FrameConstants.FAIL_PROCESS_ERROR, "任务行不存在"),
                     FrameConstants.FAIL_PROCESS_ERROR, null, null, 0, 0);
         }
-        if (!taskState.markRunning(taskNo, identity.nodeName())) {
+        if (!taskState.markRunning(taskNo, heartbeatService.nodeId())) {
             log.info("任务已在其他节点结束，忽略：taskNo={}", taskNo);
             // 别的节点已经跑完了，本节点没有产出：按"没干"收口，不回写任务行（status 仍是对方写的终态）
             return new TaskOutcome(taskNo, task.getId(), envelope.getMsgId(), FrameConstants.TASK_STATUS_SKIPPED,
@@ -259,8 +264,8 @@ public class TaskServiceImpl implements TaskService {
         Map<String, String> appKeys = envelope.getSecrets() == null || envelope.getSecrets().getAppKeys() == null
                 ? Map.of() : envelope.getSecrets().getAppKeys();
         AiTaskContext aiContext = new AiTaskContext(task.getTaskNo(), task.getId(), task.getDeviceId(),
-                task.getDeviceName(), task.getDeviceCode(), task.getNodeName(), properties.getTenantId(),
-                task.getAlgoIds(), task.getAiConnectTimeoutSeconds(), appKeys);
+                task.getDeviceName(), task.getDeviceCode(), identity.nodeName(), properties.getTenantId(),
+                task.getAlgoConfigIds(), task.getAiConnectTimeoutSeconds(), appKeys);
         for (GrabbedFrame frame : frames) {
             if (frame.failures != null && !frame.failures.isEmpty()) {
                 // 这一帧在落盘阶段就断了：记 <码> + 原因，不再登记成功记录、也不再调算法
@@ -297,8 +302,8 @@ public class TaskServiceImpl implements TaskService {
         }
         // 收口：成功写 3、失败写 4，end_time/cost_ms/fail_reason 一起落。
         // 这里是「先写库、后通知」的写库端：markFinished 返回后 execute() 才返回，
-        // handle() 随后才发 K2，控制面收到消息时库里的 status 已经是终态。
-        taskState.markFinished(taskNo, status, identity.nodeName(), failReason, firstFrameNo, grabTime,
+        // 控制面收到回调信封时库里的 ai_* 列已经落定（回调在识别链路内发出）。
+        taskState.markFinished(taskNo, status, heartbeatService.nodeId(), failReason, grabTime,
                 apiBegin, apiEnd, begin);
         long cost = Duration.between(begin, LocalDateTime.now()).toMillis();
         logJson(taskNo, taskId, status, failReason, cost, frameCount);
@@ -522,7 +527,7 @@ public class TaskServiceImpl implements TaskService {
      * 本方法负责"查源—命中复用 / 未命中降级"的流程选择与留痕；不负责 SQL 筛选与读图解码验证（findReuseSource）、
      * 不负责拉流取帧细节（grab）、不负责任务终态回写与异常收口（execute）。
      *
-     * @param task 复用任务快照，必填非 null；字段要求同 findReuseSource（deviceCode/algoIds/taskNo/taskId 等）
+     * @param task 复用任务快照，必填非 null；字段要求同 findReuseSource（deviceCode/algoConfigIds/taskNo/taskId 等）
      * @return 复用单帧清单 或 抽帧帧清单，不为 null
      * @throws IOException           命中复用源后图片读盘失败时原样抛出
      * @throws IllegalStateException 命中复用源后图片不存在、为空或解码失败时抛出
@@ -553,8 +558,8 @@ public class TaskServiceImpl implements TaskService {
      *
      * <p>【前置条件】
      * 1. 调用方（reuseOrGrab）仅在任务类型为复用（task_type=2）时调用本方法，并保证 task 非 null。
-     * 2. task.deviceCode 为本次执行设备编码（必填）；task.algoIds 可空/空白，表示本任务不调用算法。
-     * 3. 本方法自行校验：task.algoIds 为 null/空白时按空清单处理；候选记录的有效期与算法重叠由 SQL 判定。
+     * 2. task.deviceCode 为本次执行设备编码（必填）；task.algoConfigIds 可空/空白，表示本任务不调用算法。
+     * 3. 本方法自行校验：task.algoConfigIds 为 null/空白时按空清单处理；候选记录的有效期与算法重叠由 SQL 判定。
      *
      * <p>【后置条件】
      * 1. 命中：返回的复用源包含原始记录与已验证的图片字节、宽高；已写一条成功复用调用记录（写失败不影响返回值）。
@@ -580,15 +585,15 @@ public class TaskServiceImpl implements TaskService {
      * 不负责复用帧清单组装（buildReuseFrame 负责）、不负责任务终态回写与异常收口（execute 负责）、
      * 不负责消息领取与位点提交（消费者负责）。
      *
-     * @param task 当前复用任务快照，必填非 null；读取 deviceCode/algoIds 作查询入参，
+     * @param task 当前复用任务快照，必填非 null；读取 deviceCode/algoConfigIds 作查询入参，
      *             taskNo/taskId/deviceCode 用于调用日志落库与异常文案；不使用 task.reuseWindowMinutes（有效期只看候选所属任务）
      * @return 命中时返回含原始记录、图片字节与宽高的 VerifiedReuseSource；SQL 无命中或查询异常时返回 null
      * @throws IOException           本地图片读盘失败（Files.readAllBytes 抛出）时原样抛出
      * @throws IllegalStateException 图片不存在、为空或解码失败时抛出
      */
     private VerifiedReuseSource findReuseSource(FrameTask task) throws IOException {
-        // 本任务算法清单：null/空白视为空清单（不加重叠条件）；非空则去空、去重后交给 SQL 逐 id 过滤
-        String algoCsv = task.getAlgoIds();
+        // 本任务算法清单（b_ai_config 目录 ID 串）：null/空白视为空清单（不加重叠条件）；非空则去空、去重后交给 SQL 逐 id 过滤
+        String algoCsv = task.getAlgoConfigIds();
         List<String> algoIds = algoCsv == null || algoCsv.isBlank()
                 ? List.of()
                 : new ArrayList<>(idSet(algoCsv));

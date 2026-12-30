@@ -58,12 +58,11 @@ public class FrameProperties {
 
     private LongConnection longConnection = new LongConnection();
 
-    private FailNotify failNotify = new FailNotify();
-
     /**
-     * 长连接任务（b_frame_task.is_long_connection = 1）的运行参数。
+     * 长流抽帧任务（b_frame_task.task_type = 3）的运行参数。
      *
-     * <p>这里只放执行端自身的线程与扫描节拍；抽帧间隔、重建间隔、图片参数、算法清单全部来自任务快照。</p>
+     * <p>这里只放执行端自身的线程与扫描节拍；抽帧间隔（interval_seconds）、生效窗口
+     * （time_start + long_duration_minutes）、图片参数、算法清单全部来自任务快照。</p>
      */
     @Data
     public static class LongConnection {
@@ -85,17 +84,12 @@ public class FrameProperties {
         private Integer dispatchPoolSize;
         /** 算法分发待处理队列上限；不配置时沿用 queueCapacity */
         private Integer dispatchQueueCapacity;
-    }
-
-    /**
-     * 长连接任务失败通知（执行端 → 控制面 HTTP，T20）。
-     *
-     * <p>地址留空表示只记日志不发送；密钥复用 {@code frame.control.secret}，不另起一份。</p>
-     */
-    @Data
-    public static class FailNotify {
-        /** 失败通知完整地址，例如 http://host:port/frame/frameTask/longConnectionFailure */
-        private String url;
+        /**
+         * 断流重建间隔（秒）：设备运行实例重连等待的下限节奏。
+         * 旧任务快照列 rebuild_interval_seconds 已随控制面改造删除，改由执行端本地配置；
+         * 默认 30 秒，不参与启动校验（缺配置不拦启动）。
+         */
+        private Integer rebuildIntervalSeconds = 30;
     }
 
     @Data

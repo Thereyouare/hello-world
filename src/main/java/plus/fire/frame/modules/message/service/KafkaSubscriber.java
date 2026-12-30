@@ -6,7 +6,7 @@ import org.apache.kafka.clients.consumer.Consumer;
 import plus.fire.frame.common.contract.TaskEnvelope;
 
 /**
- * Kafka 连接契约：造消费者与生产者、发送回写信封。
+ * Kafka 连接契约：造消费者与生产者、发送上行消息（算法结果回调等）。
  */
 public interface KafkaSubscriber {
 
@@ -21,7 +21,7 @@ public interface KafkaSubscriber {
     Consumer<String, String> createConsumer(String groupId, String bootstrapServers, String clientIdSuffix);
 
     /**
-     * 发送 K2 回写信封：同步等 broker 确认，确认不了就抛 {@link IllegalStateException}。
+     * 发送上行消息（如算法结果回调信封）：同步等 broker 确认，确认不了就抛 {@link IllegalStateException}。
      */
     void send(String topic, String key, String payload);
 

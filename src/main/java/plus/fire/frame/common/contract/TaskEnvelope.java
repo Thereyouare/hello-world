@@ -22,13 +22,13 @@ public class TaskEnvelope {
     /** 设备编码，用于日志与视频云取流 */
     private String deviceCode;
     /**
-     * 是否长连接抽帧任务：与 b_frame_task.is_long_connection 一致，1 长连接 / 0 短流。
+     * 任务类型：与 b_frame_task.task_type 一致（1 取流抽帧 / 2 复用取图 / 3 长流抽帧）。
      *
-     * <p>控制面按 is_long_connection 下发（下划线），同时兼容驼峰写法；
-     * 缺省按短流处理，老控制面不会因此把短任务误丢进长连接通道。</p>
+     * <p>执行端按 taskType=3 分流长连接链路；缺省按短流处理，老控制面不会因此
+     * 把短任务误丢进长连接通道。</p>
      */
-    @JsonAlias({"is_long_connection", "isLongConnection"})
-    private Boolean isLongConnection;
+    @JsonAlias({"task_type", "taskType"})
+    private Integer taskType;
     /** 本次不需要的密钥可缺省 */
     private Secrets secrets;
 

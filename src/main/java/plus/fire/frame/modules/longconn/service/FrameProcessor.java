@@ -440,7 +440,7 @@ public class FrameProcessor {
                 ? Map.of() : snapshot.envelope().getSecrets().getAppKeys();
         AiTaskContext aiTask = new AiTaskContext(task.getTaskNo(), task.getId(), task.getDeviceId(),
                 task.getDeviceName(), task.getDeviceCode(), identity.nodeName(), properties.getTenantId(),
-                task.getAlgoIds(), task.getAiConnectTimeoutSeconds(), appKeys);
+                task.getAlgoConfigIds(), task.getAiConnectTimeoutSeconds(), appKeys);
         try {
             aiInvokeService.invokeFrame(aiTask, new AiFrameContext(frameNo, imageBytes, relative, grabTime),
                     recordId, snapshot.algorithms());

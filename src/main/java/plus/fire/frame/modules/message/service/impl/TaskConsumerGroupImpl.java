@@ -54,7 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <h2>与其它三个类的关系</h2>
  * <ul>
- *   <li>{@link TaskDispatchService}：一条已解析信封的领取、执行、回写 b_mq_message 与发 K2；</li>
+ *   <li>{@link TaskDispatchService}：一条已解析信封的领取、执行、回写 b_mq_message；</li>
  *   <li>{@link OffsetReporter}：把各分区位点与积压写进 {@code b_node_topic_sub}；</li>
  *   <li>{@link SubscriptionManager}：订阅清单的唯一起源，变化时回调 {@link #refresh()}。</li>
  * </ul>

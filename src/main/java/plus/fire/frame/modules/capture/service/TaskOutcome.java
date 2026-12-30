@@ -5,7 +5,7 @@ import plus.fire.frame.common.constant.FrameConstants;
 import java.time.LocalDateTime;
 
 /**
- * 一条任务的执行结果，回传给消费层决定消息状态与是否发 K2。
+ * 一条任务的执行结果，回传给消费层决定消息状态；任务闭环不发 Kafka 消息。
  *
  * <p>抽成独立 record 而不是内嵌在实现类里：接口化以后消费层（{@code TaskDispatchServiceImpl}）
  * 要拿到它，不能依赖实现类。</p>

@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * Kafka 连接工厂。消费者只在收到 H3 订阅清单后才创建；生产者只发回写信封。
+ * Kafka 连接工厂。消费者只在收到 H3 订阅清单后才创建；生产者只发上行消息（算法结果回调信封）。
  */
 @Slf4j
 @Component
@@ -80,14 +80,14 @@ public class KafkaSubscriberImpl implements KafkaSubscriber {
     }
 
     /**
-     * 发送 K2 回写信封：同步等 broker 确认，确认不了就抛 {@link IllegalStateException}。
+     * 发送上行消息（算法结果回调信封）：同步等 broker 确认，确认不了就抛 {@link IllegalStateException}。
      *
      * <p>不重试、不退避：执行端不替控制面决定重试几次、退避多久。</p>
      *
      * <p><b>为什么必须 {@code get()} 而不能只 {@code send()}</b>：{@code send()} 只把消息放进
      * producer 的发送缓冲就立刻返回，真正的失败（broker 不可达、topic 不存在、消息过大）发生在
-     * 发送线程里，只会进到 Future 里。<b>曾经这里不取 Future、不注册回调，K2 丢没丢完全没人知道，
-     * 上一行却照样打"已投递"，导致控制面永远收不到回写而执行端日志一片正常</b>。</p>
+     * 发送线程里，只会进到 Future 里。<b>曾经这里不取 Future、不注册回调，信封丢没丢完全没人知道，
+     * 上一行却照样打"已投递"，导致控制面永远收不到回调而执行端日志一片正常</b>。</p>
      *
      * <p>等待上限由 producer 的 {@code delivery.timeout.ms}（8 秒）兜底，另加
      * {@code frame.kafka.close-timeout-seconds} 作为本地超时，避免 broker 半死不活时把消费线程挂太久。</p>
@@ -101,18 +101,18 @@ public class KafkaSubscriberImpl implements KafkaSubscriber {
         } catch (InterruptedException e) {
             // 恢复中断位：上层（优雅停机）靠它判断要不要继续等
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("回写信封被中断：topic=" + topic, e);
+            throw new IllegalStateException("上行消息发送被中断：topic=" + topic, e);
         } catch (ExecutionException e) {
             // KafkaProducer 把真实原因包在 ExecutionException 里，去掉这一层再抛，日志才看得见根因
             Throwable cause = e.getCause() == null ? e : e.getCause();
-            throw new IllegalStateException("回写信封失败：topic=" + topic + " 原因=" + cause.getMessage(), cause);
+            throw new IllegalStateException("回调信封发送失败：topic=" + topic + " 原因=" + cause.getMessage(), cause);
         } catch (TimeoutException e) {
-            throw new IllegalStateException("回写信封超时（" + timeoutSeconds + " 秒）：topic=" + topic, e);
+            throw new IllegalStateException("回调信封发送超时（" + timeoutSeconds + " 秒）：topic=" + topic, e);
         } catch (RuntimeException e) {
             // send() 自身在线程池满/已关闭时会抛，语义同样是"没发出去"
-            throw new IllegalStateException("回写信封提交失败：topic=" + topic + " 原因=" + e.getMessage(), e);
+            throw new IllegalStateException("回调信封提交失败：topic=" + topic + " 原因=" + e.getMessage(), e);
         }
-        log.debug("回写信封已投递 topic={} key={} partition={} offset={}",
+        log.debug("回调信封已投递 topic={} key={} partition={} offset={}",
                 topic, key, metadata.partition(), metadata.offset());
     }
 

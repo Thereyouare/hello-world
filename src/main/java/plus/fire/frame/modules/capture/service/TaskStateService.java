@@ -12,8 +12,8 @@ import java.time.LocalDateTime;
  *   <li>准入只看消息行——{@link #claim(Long, Long)} 用一条条件 UPDATE 抢 {@code b_mq_message}
  *       （{@code msg_status in ('0','2')} → {@code '1'}），执行端不再读 {@code b_frame_task.status}
  *       做任务级幂等；</li>
- *   <li>任务行只回写 11 个结果列——{@link #markFinished} 的 SQL 在 mapper.xml 固定列清单，
- *       不写参数列、不写节点管理列。</li>
+ *   <li>任务行只回写 10 个结果列——{@link #markFinished} 的 SQL 在 mapper.xml 固定列清单，
+ *       不写参数列、不写节点管理列（node_id 是结果列：执行端回填自己，控制面按它回查节点名）。</li>
  * </ul>
  */
 public interface TaskStateService {
@@ -30,12 +30,15 @@ public interface TaskStateService {
      */
     boolean claim(Long msgId, Long nodeId);
 
-    /** 置执行中（status=2 + begin_time + node_name）；返回 false 表示任务行已被别的节点收口 */
-    boolean markRunning(String taskNo, String nodeName);
+    /** 置执行中（status=2 + begin_time + node_id）；返回 false 表示任务行已被别的节点收口 */
+    boolean markRunning(String taskNo, Long nodeId);
 
-    /** 终态回写：成功 3 / 失败 4，一次写完 11 列中的结果列；内部 3 次短退避 */
-    void markFinished(String taskNo, int status, String nodeName, String failReason,
-                      Integer frameNo, LocalDateTime grabTime,
+    /**
+     * 终态回写：成功 3 / 失败 4，一次写完 10 个结果列；内部 3 次短退避。
+     * 帧号随每帧记录落在 b_frame_grab_record，任务行不再回写 frame_no。
+     */
+    void markFinished(String taskNo, int status, Long nodeId, String failReason,
+                      LocalDateTime grabTime,
                       LocalDateTime apiBeginTime, LocalDateTime apiEndTime,
                       LocalDateTime beginTime);
 

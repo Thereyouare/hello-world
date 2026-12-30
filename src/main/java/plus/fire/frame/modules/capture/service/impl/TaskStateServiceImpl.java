@@ -117,7 +117,7 @@ public class TaskStateServiceImpl implements TaskStateService {
     }
 
     /**
-     * 抢占执行权并进入「执行中」：写 status=2 + begin_time + node_name。
+     * 抢占执行权并进入「执行中」：写 status=2 + begin_time + node_id。
      *
      * <p>这一步是幂等判断之后的自然延续，也是"在途任务计入并发配额"的起点——
      * 返回 true 才说明这条消息真的归本节点执行；返回 false 说明任务行不见了，
@@ -128,12 +128,12 @@ public class TaskStateServiceImpl implements TaskStateService {
      * 造成"任务其实没跑却显示完成"。重投的准入已经在 {@link #claim} 上按消息行卡住了，
      * 任务行这里只负责如实记录"谁在什么时候开始跑"。</p>
      *
-     * @param taskNo   任务号，必填
-     * @param nodeName 本节点名，写进 node_name 列用于排障归属
+     * @param taskNo 任务号，必填
+     * @param nodeId 本节点主键（b_frame_node.id），写进 node_id 列；控制面展示节点名时按它回查节点表
      * @return true 表示抢占成功；false 表示任务行不存在（调用方按跳过处理）
      */
-    public boolean markRunning(String taskNo, String nodeName) {
-        return taskWriteMapper.markRunning(taskNo, nodeName, LocalDateTime.now()) > 0;
+    public boolean markRunning(String taskNo, Long nodeId) {
+        return taskWriteMapper.markRunning(taskNo, nodeId, LocalDateTime.now()) > 0;
     }
 
     /**
@@ -143,7 +143,7 @@ public class TaskStateServiceImpl implements TaskStateService {
      * <p>成功(3)和失败(4)共用这个方法：两者要写的列完全一样，差别只在 status 与 fail_reason
      * 有没有值，拆成两个方法只会让漏写某列成为可能。</p>
      *
-     * <p>为什么必须重试：这里是"先写库、后发 K2"的写库端，一次 DB 抖动就会让任务停在执行中，
+     * <p>为什么必须重试：这里是"先写库、后通知"的写库端，一次 DB 抖动就会让任务停在执行中，
      * 而控制面看到执行中会当成节点卡死。退避 200ms、400ms，总耗时控制在 1 秒内，
      * 不阻塞消费线程太久；三次都失败就记 error 日志，靠日志兜底排查。</p>
      *
@@ -151,16 +151,15 @@ public class TaskStateServiceImpl implements TaskStateService {
      *
      * @param taskNo      任务号
      * @param status      终态（成功 3 / 失败 4）
-     * @param nodeName    本节点名
+     * @param nodeId      本节点主键（b_frame_node.id），写进 node_id
      * @param failReason  失败文案，可为 null（成功时传 null），超 500 截断
-     * @param frameNo     首帧号，可为 null
      * @param grabTime    抓帧时间，可为 null
      * @param apiBeginTime 算法开始时间，可为 null
      * @param apiEndTime  算法结束时间，可为 null
      * @param beginTime   本方法起始时间，用于现算 cost_ms，可为 null
      */
-    public void markFinished(String taskNo, int status, String nodeName, String failReason,
-                             Integer frameNo, LocalDateTime grabTime,
+    public void markFinished(String taskNo, int status, Long nodeId, String failReason,
+                             LocalDateTime grabTime,
                              LocalDateTime apiBeginTime, LocalDateTime apiEndTime,
                              LocalDateTime beginTime) {
         String detail = truncate(failReason, 500);
@@ -168,7 +167,7 @@ public class TaskStateServiceImpl implements TaskStateService {
             LocalDateTime end = LocalDateTime.now();
             Long cost = beginTime == null ? null : Duration.between(beginTime, end).toMillis();
             int rows = taskWriteMapper.markFinished(taskNo, status, end, apiBeginTime, apiEndTime, cost,
-                    detail, nodeName, grabTime, frameNo);
+                    detail, nodeId, grabTime);
             if (rows > 0) {
                 return;
             }

@@ -119,6 +119,36 @@ public class ExecutionWindow {
         return ALL_DAY_INSTANCE;
     }
 
+    /**
+     * 按长流任务的「起点 + 持续时长」构建每日生效窗口。
+     *
+     * <p>【业务行为】控制面在任务快照上写 {@code time_start}（HH:mm 起点）与
+     * {@code long_duration_minutes}（每日持续分钟数，可跨天隔夜）：起点为空 → 全天；
+     * 时长 ≥ 1440 分钟等价于全天；其余情况构造成单段 [start, start+duration)，
+     * 跨零点由 {@link ExecutionTimeRange} 原生支持（如 23:00 起 120 分钟 → 23:00-01:00）。</p>
+     *
+     * <p>解析失败（起点格式错、时长非正数）抛 {@link IllegalArgumentException}，
+     * 由到达链路转成任务失败收口，不做静默兜底。</p>
+     *
+     * @param timeStart       生效时段开始时间 HH:mm，可为 null/空白（视为全天）
+     * @param durationMinutes 每日生效窗口持续分钟数，必须为正数
+     */
+    public static ExecutionWindow fromDailyWindow(String timeStart, int durationMinutes) {
+        if (durationMinutes <= 0) {
+            throw new IllegalArgumentException("抽帧时长必须为正数（分钟），当前：" + durationMinutes);
+        }
+        if (timeStart == null || timeStart.isBlank() || durationMinutes >= 24 * 60) {
+            return ALL_DAY_INSTANCE;
+        }
+        LocalTime start;
+        try {
+            start = LocalTime.parse(timeStart.trim());
+        } catch (DateTimeParseException e) {
+            throw new IllegalArgumentException("生效时段开始时间非法，应为 24 小时制 HH:mm：" + timeStart);
+        }
+        return of(List.of(new ExecutionTimeRange(start, start.plusMinutes(durationMinutes))));
+    }
+
     /** 按时段列表构建时间窗并推导模式（空列表即全天） */
     public static ExecutionWindow of(List<ExecutionTimeRange> ranges) {
         if (ranges == null || ranges.isEmpty()) {

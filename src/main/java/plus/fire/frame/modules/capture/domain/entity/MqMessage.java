@@ -24,7 +24,7 @@ import java.time.LocalDateTime;
 @TableName("b_mq_message")
 public class MqMessage {
 
-    /** 主键，与 K1/K2 信封的 msgId 同源 */
+    /** 主键，与 K1 信封、算法结果回调信封的 msgId 同源 */
     @TableId(type = IdType.AUTO)
     private Long id;
 

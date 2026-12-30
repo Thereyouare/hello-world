@@ -192,10 +192,10 @@ public class NodeRuntime {
     }
 
     /**
-     * 结果回写（K2）连续失败次数。
+     * 算法结果回调连续失败次数。
      *
      * <p>写在这里而不是让状态快照去问 Kafka 生产者：PING 与心跳都从同一个地方取数，
-     * 换传输层时不必再改状态快照的依赖。由 {@code TaskReportPublisher} 在发送成功/失败时喂进来。</p>
+     * 换传输层时不必再改状态快照的依赖。由 {@code AlgorithmResultPublisherImpl} 在发送成功/失败时喂进来。</p>
      */
     public long reportFailureCount() {
         return status.reportFailureCount();

@@ -48,9 +48,11 @@ public final class FrameConstants {
     public static final int TASK_STATUS_FAILED = 4;
     public static final int TASK_STATUS_SKIPPED = 5;
 
-    /** 任务类型：1 取流抽帧 2 复用取图 */
+    /** 任务类型：1 取流抽帧 2 复用取图 3 长流抽帧（字典 frame_task_type，与控制面 FrameTaskTypeEnum 一致） */
     public static final int TASK_TYPE_GRAB = 1;
     public static final int TASK_TYPE_REUSE = 2;
+    /** 长流抽帧：控制面只下发一次，执行端按生效窗口每日循环；K1 信封按 taskType=3 分流到长连接链路 */
+    public static final int TASK_TYPE_LONG_STREAM = 3;
 
     /** 消息状态：0 待消费 1 消费中 2 待重试 3 已消费 4 最终失败（与 b_mq_message.msg_status 字典一致） */
     public static final String MSG_STATUS_PENDING = "0";
@@ -250,12 +252,6 @@ public final class FrameConstants {
 
     /** 信封体积上限（字节，K1 契约 ≤2KB） */
     public static final int MAX_ENVELOPE_LENGTH = 2048;
-
-    /** 长连接任务失败通知最大尝试次数（首次 + 2 次重试，见 docs/长连接任务失败通知接口.md） */
-    public static final int FAIL_NOTIFY_MAX_ATTEMPTS = 3;
-
-    /** 长连接任务失败通知重试间隔（毫秒）：第 2 次等 1s，第 3 次等 2s */
-    public static final long[] FAIL_NOTIFY_RETRY_BACKOFF_MS = {1000L, 2000L};
 
     /** H8 点对点关闭会话返回码：0 表示未找到该设备的会话 */
     public static final int CLOSE_SESSION_NOT_FOUND = 0;

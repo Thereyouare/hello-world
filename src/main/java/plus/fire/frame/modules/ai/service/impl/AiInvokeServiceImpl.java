@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import plus.fire.frame.common.constant.FrameConstants;
+import plus.fire.frame.common.contract.AlgorithmResultEnvelope;
 import plus.fire.frame.modules.ai.domain.entity.AiCallLog;
 import plus.fire.frame.modules.ai.entity.AiConfig;
 import plus.fire.frame.modules.ai.model.AiFrameContext;
@@ -15,11 +16,13 @@ import plus.fire.frame.modules.ai.model.AlgorithmSpec;
 import plus.fire.frame.modules.ai.service.AiCallLogService;
 import plus.fire.frame.modules.ai.service.AiClient;
 import plus.fire.frame.modules.ai.service.AiInvokeService;
+import plus.fire.frame.modules.ai.service.AlgorithmResultPublisher;
 import plus.fire.frame.modules.device.mapper.AiCallLogMapper;
 import plus.fire.frame.modules.device.mapper.AiConfigMapper;
 import plus.fire.frame.modules.device.mapper.FrameGrabRecordMapper;
 
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -36,6 +39,9 @@ import java.util.Set;
  *
  * <p>调用地址/超时/重试以 {@code b_ai_config} 为真源，表不可用时回退任务快照；
  * 主算法结果回填 {@code b_frame_grab_record.ai_*} 只走显式列更新，不碰抽帧记录的其他列。</p>
+ *
+ * <p>识别成功的结论（含 hasAlarm=0 的正常识别）在本地回写完成后经
+ * {@link AlgorithmResultPublisher} 回传控制端；算法失败不回调，失败明细已在 b_ai_call_log。</p>
  */
 @Slf4j
 @Component
@@ -48,19 +54,26 @@ public class AiInvokeServiceImpl implements AiInvokeService {
     /** 算法配置表只读：每个任务批量预读一次，供取址与超时/重试取值 */
     private final AiConfigMapper aiConfigMapper;
     private final FrameGrabRecordMapper grabRecordMapper;
+    /** 算法结果回调端口（传输实现在消息模块）：识别成功后回传控制端 */
+    private final AlgorithmResultPublisher resultPublisher;
+
+    /** 信封抓取时间格式：构造即格式化为字符串，消费端不依赖 JSR310 解析 */
+    private static final DateTimeFormatter GRAB_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
 
     public AiInvokeServiceImpl(ObjectMapper objectMapper,
                                AiClient aiClient,
                                AiCallLogService aiCallLogService,
                                AiCallLogMapper aiCallLogMapper,
                                AiConfigMapper aiConfigMapper,
-                               FrameGrabRecordMapper grabRecordMapper) {
+                               FrameGrabRecordMapper grabRecordMapper,
+                               AlgorithmResultPublisher resultPublisher) {
         this.objectMapper = objectMapper;
         this.aiClient = aiClient;
         this.aiCallLogService = aiCallLogService;
         this.aiCallLogMapper = aiCallLogMapper;
         this.aiConfigMapper = aiConfigMapper;
         this.grabRecordMapper = grabRecordMapper;
+        this.resultPublisher = resultPublisher;
     }
 
     /**
@@ -129,6 +142,10 @@ public class AiInvokeServiceImpl implements AiInvokeService {
                 } else {
                     fillRecordAiFailure(recordId, spec, result.getErrorMsg());
                 }
+            }
+            // 识别成功（含 hasAlarm=0 的正常识别）即回传控制端：本地回写已完成，回调失败不影响上面的落库
+            if (result.isSuccess()) {
+                resultPublisher.publish(buildResultEnvelope(task, frame, algoId, spec, result));
             }
             // 算法失败只记明细，不影响任务状态（status 仍为成功），
             // 哪个算法失败了看 b_ai_call_log 的 success/fail_reason/error_msg
@@ -201,6 +218,57 @@ public class AiInvokeServiceImpl implements AiInvokeService {
                 truncate(spec.getVersion(), 64),
                 truncate(errorMessage, 500),
                 LocalDateTime.now());
+    }
+
+    /**
+     * 把一次成功的识别结果封装成回传信封。
+     *
+     * <p>【业务行为】
+     * 从任务/帧现场与算法结果中取值组装 {@link AlgorithmResultEnvelope}：标识字段来自任务与帧，
+     * 结论字段（hasAlarm/alarmType/confidence/bbox/resultRows）原样取自算法返回值，不做二次判定；
+     * 抓取时间在这里格式化为字符串，逐条输出行完整携带。</p>
+     *
+     * <p>【前置条件】
+     * 调用方已确认识别成功；任务与帧现场非空。</p>
+     *
+     * <p>【后置条件】
+     * 返回的信封只含可回传字段：密钥、图片字节、完整流地址不进信封。</p>
+     *
+     * <p>【异常语义】
+     * 不抛出异常；缺省字段按 null/空处理，由消费端按需判空。</p>
+     *
+     * <p>【副作用】
+     * 无；纯构造。</p>
+     *
+     * <p>【能力边界】
+     * 只做结果搬运与格式化，不负责发送（由 {@link AlgorithmResultPublisher} 负责）、
+     * 不负责判定告警口径。</p>
+     *
+     * @param task     当前任务现场
+     * @param frame    当前帧现场
+     * @param algoId   算法配置 ID（可空：algo_ids 脏片段时该位置无配置 ID）
+     * @param spec     算法清单项
+     * @param result   本次识别结果（已确认成功）
+     * @return 可回传的结果信封
+     */
+    private AlgorithmResultEnvelope buildResultEnvelope(AiTaskContext task, AiFrameContext frame,
+                                                        Long algoId, AlgorithmSpec spec, AiResult result) {
+        AlgorithmResultEnvelope envelope = new AlgorithmResultEnvelope();
+        envelope.setTaskId(task.taskId());
+        envelope.setTaskNo(task.taskNo());
+        envelope.setDeviceCode(task.deviceCode());
+        envelope.setFrameNo(frame.frameNo());
+        envelope.setGrabTime(frame.grabTime() == null ? null : frame.grabTime().format(GRAB_TIME_FORMAT));
+        envelope.setAlgorithmId(algoId);
+        envelope.setAlgorithmName(spec.getName());
+        envelope.setAlgorithmVersion(spec.getVersion());
+        envelope.setHasAlarm(result.getHasAlarm());
+        envelope.setAlarmType(result.getAlarmType());
+        envelope.setConfidence(result.getConfidence());
+        envelope.setBbox(result.getBbox());
+        envelope.setImagePath(frame.relativePath());
+        envelope.setResultRows(result.getResultRows());
+        return envelope;
     }
 
     /** 逗号分隔的算法配置 ID；非法片段跳过，保持位置与 algo_json 对齐 */

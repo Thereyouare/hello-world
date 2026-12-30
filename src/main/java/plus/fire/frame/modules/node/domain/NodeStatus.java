@@ -18,7 +18,7 @@ public final class NodeStatus {
     /** 最近一次心跳是否成功 */
     private volatile boolean lastBeatOk;
 
-    /** 结果回写（K2）连续失败次数，发送成功一次即清零 */
+    /** 算法结果回调发送连续失败次数，发送成功一次即清零 */
     private volatile long reportFailureCount;
 
     /** 进程启动时刻（毫秒时间戳），存活接口据此算运行时长 */

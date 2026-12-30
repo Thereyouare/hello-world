@@ -197,7 +197,7 @@ public class SelfProtectionImpl implements SelfProtection {
 
     /**
      * 按任务结果记账（连续失败熔断）。执行端以前根本没调这里，连续失败熔断形同虚设；
-     * 现在由 {@code TaskServiceImpl} 在回写任务状态后、发 K2 之前统一调一次。
+     * 现在由 {@code TaskServiceImpl} 在回写任务状态后统一调一次。
      *
      * <p>只看"任务失败"这一个信号：算法失败不算任务失败，所以不会触发这里的熔断——
      * 这是刻意的，否则一个算法网关 401 就能把整个节点停掉。</p>

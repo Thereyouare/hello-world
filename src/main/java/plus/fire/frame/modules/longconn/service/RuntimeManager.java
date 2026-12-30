@@ -16,6 +16,7 @@ import plus.fire.frame.modules.longconn.domain.runtime.DeviceRuntime;
 import plus.fire.frame.modules.longconn.domain.runtime.RuntimeStatus;
 import plus.fire.frame.modules.longconn.domain.sampling.ExecutionWindow;
 import plus.fire.frame.modules.longconn.domain.sampling.SamplingRule;
+import plus.fire.frame.modules.node.service.HeartbeatService;
 import plus.fire.frame.modules.node.service.NodeIdentityHolder;
 
 import java.time.Duration;
@@ -48,7 +49,8 @@ public class RuntimeManager {
     private final TaskStateService taskState;
     private final AiInvokeService aiInvokeService;
     private final NodeIdentityHolder identity;
-    private final LongConnectionFailureNotifier failureNotifier;
+    /** 节点主键真源（b_frame_node.id）：任务行 node_id 回填按它写 */
+    private final HeartbeatService heartbeatService;
     private final RuntimeRegistry registry;
     private final VideoSessionManager sessionManager;
 
@@ -81,8 +83,8 @@ public class RuntimeManager {
      * @param properties       帧服务配置，必填且非 null；提供长连接线程池与重连/退避参数
      * @param taskState        任务状态服务，必填且非 null；用于加载任务与回写任务状态
      * @param aiInvokeService  算法调用服务，必填且非 null；用于解析任务算法清单
-     * @param identity         节点身份持有者，必填且非 null；提供节点名用于状态回写
-     * @param failureNotifier  长连接失败通知器，必填且非 null；用于失败收口后通知控制面
+     * @param identity         节点身份持有者，必填且非 null；提供节点名用于日志与调用号
+     * @param heartbeatService 节点心跳服务，必填且非 null；nodeId() 提供任务行回填的节点主键
      * @param registry         运行实例索引，必填且非 null
      * @param sessionManager   视频会话管理器，必填且非 null
      */
@@ -90,14 +92,14 @@ public class RuntimeManager {
                           TaskStateService taskState,
                           AiInvokeService aiInvokeService,
                           NodeIdentityHolder identity,
-                          LongConnectionFailureNotifier failureNotifier,
+                          HeartbeatService heartbeatService,
                           RuntimeRegistry registry,
                           VideoSessionManager sessionManager) {
         this.properties = properties;
         this.taskState = taskState;
         this.aiInvokeService = aiInvokeService;
         this.identity = identity;
-        this.failureNotifier = failureNotifier;
+        this.heartbeatService = heartbeatService;
         this.registry = registry;
         this.sessionManager = sessionManager;
     }
@@ -236,7 +238,7 @@ public class RuntimeManager {
      *
      * <p>【副作用】
      * 数据持久化：拒绝路径可能加载任务行并回写任务失败状态与失败原因。
-     * 状态变化：任务异步处理中会修改运行实例与规则登记。外部交互：拒绝路径可能通知控制面失败。
+     * 状态变化：任务异步处理中会修改运行实例与规则登记。外部交互：无。
      * 消息与任务：投递一个到达处理任务到线程池。文件及资源：无。
      *
      * <p>【能力边界】
@@ -275,7 +277,7 @@ public class RuntimeManager {
      * 仅在到达线程池拒绝任务时调用；调用方保证信封非空。
      *
      * <p>【后置条件】
-     * 任务存在时尝试将其标记为失败并发送失败通知（通知失败不影响其他路径）；
+     * 任务存在时将其失败收口（写失败状态与失败原因）；
      * 任务不存在或加载失败时不修改任何数据。
      *
      * <p>【异常语义】
@@ -283,7 +285,7 @@ public class RuntimeManager {
      *
      * <p>【副作用】
      * 数据持久化：可能将任务置为失败并写失败原因。状态变化：无本方法直接持有的内存状态变化。
-     * 外部交互：可能通知控制面任务失败。消息与任务：无。文件及资源：无。
+     * 外部交互：无。消息与任务：无。文件及资源：无。
      *
      * <p>【能力边界】
      * 只做线程池拒绝场景的失败收口，不重新入队，也不重试到达处理。
@@ -329,7 +331,7 @@ public class RuntimeManager {
      * <p>【副作用】
      * 数据持久化：把任务置为执行中；校验失败时写任务失败状态与失败原因。
      * 状态变化：登记或替换设备运行实例与采样规则，可能将已失败实例重置为等待连接。
-     * 外部交互：状态回写阶段可能写数据库；失败收口会通知控制面。消息与任务：无。文件及资源：无。
+     * 外部交互：状态回写阶段写数据库。消息与任务：无。文件及资源：无。
      *
      * <p>【能力边界】
      * 本方法只做到规则登记，不建立视频连接（由调度器转交协调器在工作池中触发），也不执行抽帧。
@@ -348,18 +350,19 @@ public class RuntimeManager {
             log.info("长连接任务已是终态，忽略：taskNo={}", taskNo);
             return;
         }
-        if (!taskState.markRunning(taskNo, identity.nodeName())) {
+        if (!taskState.markRunning(taskNo, heartbeatService.nodeId())) {
             log.info("长连接任务已被其他节点处理，忽略：taskNo={}", taskNo);
             return;
         }
-        Integer interval = task.getSamplingIntervalSeconds();
-        Integer rebuild = task.getRebuildIntervalSeconds();
+        Integer interval = task.getIntervalSeconds();
         if (interval == null || interval <= 0) {
             failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：抽帧间隔缺失或非法");
             return;
         }
-        if (rebuild == null || rebuild <= 0) {
-            failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：重建间隔缺失或非法");
+        Integer duration = task.getLongDurationMinutes();
+        if (duration == null || duration <= 0) {
+            // 长流任务的每日生效窗口全靠它撑（可跨天隔夜），缺失就不知道该抽多久，直接失败收口
+            failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：抽帧时长缺失或非法");
             return;
         }
         if (task.getConnectTimeoutSeconds() == null || task.getConnectTimeoutSeconds() <= 0
@@ -367,15 +370,18 @@ public class RuntimeManager {
             failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：连接/读取超时缺失或非法");
             return;
         }
-        // 生效时段在登记前解析：非法配置的任务不进规则，直接失败收口（空/空白 = 全天）
+        // 生效窗口在登记前解析：起点 HH:mm + 持续分钟数（可跨天隔夜）；空起点 = 全天。
+        // 非法配置的任务不进规则，直接失败收口
         ExecutionWindow executionWindow;
         try {
-            executionWindow = ExecutionWindow.parse(task.getTimeStart());
+            executionWindow = ExecutionWindow.fromDailyWindow(task.getTimeStart(), duration);
         } catch (IllegalArgumentException e) {
             failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：" + e.getMessage());
             return;
         }
         List<AlgorithmSpec> algorithms = aiInvokeService.parseAlgorithms(task.getAlgoJson());
+        // 断流重建间隔不再来自任务快照（列已随控制面改造删除），按执行端本地配置取
+        int rebuild = properties.getLongConnection().getRebuildIntervalSeconds();
         SamplingRule rule = new SamplingRule(task, envelope, algorithms, interval, rebuild, executionWindow);
         String deviceCode = task.getDeviceCode();
         try {
@@ -404,8 +410,8 @@ public class RuntimeManager {
             failLongTask(task, FrameConstants.FAIL_PROCESS_ERROR, "配置校验失败：" + e.getMessage());
             return;
         }
-        log.info("长连接任务到达 deviceCode={} taskNo={} intervalSeconds={} rebuildIntervalSeconds={} algorithms={}",
-                deviceCode, taskNo, interval, rebuild, algorithms.size());
+        log.info("长连接任务到达 deviceCode={} taskNo={} intervalSeconds={} windowMinutes={} algorithms={}",
+                deviceCode, taskNo, interval, duration, algorithms.size());
     }
 
     /**
@@ -470,7 +476,7 @@ public class RuntimeManager {
      * 外部交互：无。消息与任务：无。文件及资源：关闭视频会话读取线程并清理帧缓冲。
      *
      * <p>【能力边界】
-     * 只负责实例与会话收口，不负责任务状态回写与失败通知。
+     * 只负责实例与会话收口，不负责任务状态回写。
      *
      * @param runtime 待退出的设备运行实例，必填且非 null
      */
@@ -589,7 +595,7 @@ public class RuntimeManager {
      * <p>【副作用】
      * 数据持久化：失败达到上限时回写任务失败状态与失败原因。
      * 状态变化：占用连接锁、标记实例状态与错误、重置或递增重连计数。
-     * 外部交互：调用会话管理器取址与建立视频流连接；失败收口可能通知控制面。
+     * 外部交互：调用会话管理器取址与建立视频流连接。
      * 消息与任务：无。文件及资源：建立会话会创建读取线程并可能替换旧会话。
      *
      * <p>【能力边界】
@@ -650,7 +656,7 @@ public class RuntimeManager {
      * 仅在 {@link #ensureSession} 建立会话失败时调用；调用方需传入失败时使用的主规则与失败码。
      *
      * <p>【后置条件】
-     * 失败次数被累加、错误被记录；达到上限时规则被移除、对应任务被标记失败并通知控制面，
+     * 失败次数被累加、错误被记录；达到上限时规则被移除、对应任务被标记失败（写失败状态与失败原因），
      * 设备其他规则不受影响继续参与后续重连。
      *
      * <p>【异常语义】
@@ -659,7 +665,7 @@ public class RuntimeManager {
      * <p>【副作用】
      * 数据持久化：达到上限时把对应任务置为失败并写失败原因。
      * 状态变化：递增或清零重连计数、更新上次错误、移除并停用规则，计划为空时关闭实例。
-     * 外部交互：达到上限时通知控制面任务失败。消息与任务：无。
+     * 外部交互：无（失败收口只写库，无 HTTP/Kafka 通知）。消息与任务：无。
      * 文件及资源：计划清空时关闭视频会话并释放读取线程与缓冲。
      *
      * <p>【能力边界】
@@ -732,53 +738,40 @@ public class RuntimeManager {
 
     /**
      * 【方法职责】
-     * 长连接任务失败收口：把任务置为失败并写失败原因，确认落库后再通知控制面。
+     * 长连接任务失败收口：把任务置为失败并写失败原因。
      *
      * <p>【业务行为】
-     * 以失败码与详情拼接失败原因，调用任务状态服务回写失败状态与完成信息；随后回读任务行确认状态已为失败，
-     * 只有确认落库时才通知控制面，否则记错误日志不发送通知。最后记录收口告警日志。
+     * 以失败码与详情拼接失败原因，调用任务状态服务回写失败状态与完成信息；
+     * 失败原因通过 b_frame_task.fail_reason 供控制面回库读取，采集端不另发通知。最后记录收口告警日志。
      *
      * <p>【前置条件】
      * 调用方需传入已加载的任务、失败码与非空失败详情；调用方应保证任务仍处于本节点可收口的状态。
      *
      * <p>【后置条件】
-     * 任务行被更新为失败状态并写入失败原因；仅在回读确认失败状态后向控制面发送失败通知。
-     * 未确认落库时不发送通知，避免控制面收到失败而库里仍是执行中。
+     * 任务行被更新为失败状态并写入失败原因；本方法不向控制面发送任何业务消息，
+     * 失败原因通过 b_frame_task.fail_reason 供控制面回库读取。
      *
      * <p>【异常语义】
-     * 回写阶段运行时异常在方法内捕获并记错误日志，不向调用方抛出；回读与通知阶段异常同样在方法内处理。
+     * 回写阶段不抛异常：markFinished 自带 3 次写库尝试，写失败只记错误日志。
      *
      * <p>【副作用】
      * 数据持久化：更新任务的失败状态与失败原因（回写列由任务状态服务决定）。
-     * 状态变化：无内存状态变化。外部交互：回读任务行，并在确认落库后通过失败通知器通知控制面。
-     * 消息与任务：无（通知走独立通道）。文件及资源：无。
+     * 状态变化：无内存状态变化。外部交互：无（只写库，无 HTTP/Kafka 通知）。消息与任务：无。文件及资源：无。
      *
      * <p>【能力边界】
-     * 只负责失败状态回写与失败通知，不负责释放运行实例与规则（由调用方在适当时机另行处理），
-     * 也不负责成功结果回写。
+     * 只负责失败状态回写，不负责释放运行实例与规则（由调用方在适当时机另行处理），
+     * 不负责成功结果回写，也不负责向控制面发送业务消息。
      *
-     * @param task     待收口的任务，必填且非 null；其任务号、id 与设备编码用于回写与通知
+     * @param task     待收口的任务，必填且非 null；其任务号与设备编码用于回写与日志
      * @param failCode 失败码，来自连接异常或处理失败分类
      * @param detail   失败详情，必填且非 null，会与失败码拼成失败原因
      */
     private void failLongTask(FrameTask task, int failCode, String detail) {
         String reason = FrameConstants.failReason(failCode, detail);
-        boolean written = false;
-        try {
-            taskState.markFinished(task.getTaskNo(), FrameConstants.TASK_STATUS_FAILED, identity.nodeName(),
-                    reason, null, null, null, null, null);
-            // markFinished 不抛异常、写失败只记日志，这里回读确认落库后再发通知，避免控制面收到"失败"而库里仍是执行中
-            FrameTask latest = taskState.loadByTaskNo(task.getTaskNo());
-            written = latest != null && latest.getStatus() != null
-                    && latest.getStatus() == FrameConstants.TASK_STATUS_FAILED;
-        } catch (RuntimeException e) {
-            log.error("长连接任务失败收口写库异常 taskNo={}：{}", task.getTaskNo(), e.getMessage());
-        }
-        if (written) {
-            failureNotifier.notifyFailure(task.getId(), task.getTaskNo(), task.getDeviceCode(), failCode, detail);
-        } else {
-            log.error("长连接任务失败收口未确认落库，不发送失败通知 taskNo={} failCode={}", task.getTaskNo(), failCode);
-        }
+        // markFinished 自带 3 次写库尝试，写失败由任务状态服务记日志；失败原因由控制面回库读取，
+        // 采集端不再向控制面推送任何业务消息
+        taskState.markFinished(task.getTaskNo(), FrameConstants.TASK_STATUS_FAILED, heartbeatService.nodeId(),
+                reason, null, null, null, null);
         log.warn("长连接任务失败收口 taskNo={} deviceCode={} failCode={} reason={}",
                 task.getTaskNo(), task.getDeviceCode(), failCode, reason);
     }
