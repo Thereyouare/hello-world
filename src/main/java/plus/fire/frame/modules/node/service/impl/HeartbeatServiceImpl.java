@@ -75,14 +75,14 @@ public class HeartbeatServiceImpl implements HeartbeatService {
     private volatile String nodeCode;
 
     public HeartbeatServiceImpl(FrameNodeMapper frameNodeMapper,
-                            FrameNodeHeartbeatMapper heartbeatMapper,
-                            NodeMetricMapper nodeMetricMapper,
-                            ResourceProbe resourceProbe,
-                            NodeRuntime nodeRuntime,
-                            FrameProperties properties,
-                            NodeIdentityHolder identityHolder,
-                            SelfProtection selfProtection,
-                            NodeGuardPolicyMapper guardPolicyMapper) {
+                                FrameNodeHeartbeatMapper heartbeatMapper,
+                                NodeMetricMapper nodeMetricMapper,
+                                ResourceProbe resourceProbe,
+                                NodeRuntime nodeRuntime,
+                                FrameProperties properties,
+                                NodeIdentityHolder identityHolder,
+                                SelfProtection selfProtection,
+                                NodeGuardPolicyMapper guardPolicyMapper) {
         this.frameNodeMapper = frameNodeMapper;
         this.heartbeatMapper = heartbeatMapper;
         this.nodeMetricMapper = nodeMetricMapper;
@@ -282,24 +282,19 @@ public class HeartbeatServiceImpl implements HeartbeatService {
                 return currentNode();
             }
             String name = identityHolder.nodeName();
-            try {
-                FrameNode node = frameNodeMapper.selectByNodeName(name);
-                if (node == null) {
-                    node = buildIdentity(name);
-                    frameNodeMapper.insert(node);
-                    log.info("节点注册完成：nodeName={}, nodeId={}, hostIp={}:{}",
-                            name, node.getId(), node.getHostIp(), node.getHostPort());
-                } else {
-                    log.info("节点已存在，沿用原记录：nodeName={}, nodeId={}, nodeCode={}",
-                            name, node.getId(), node.getNodeCode());
-                }
-                this.nodeId = node.getId();
-                this.nodeCode = node.getNodeCode();
-                return node;
-            } catch (DataAccessException e) {
-                log.warn("节点注册失败：{}", e.getMostSpecificCause().getMessage());
-                return null;
+            FrameNode node = frameNodeMapper.selectByNodeName(name);
+            if (node == null) {
+                node = buildIdentity(name);
+                frameNodeMapper.insert(node);
+                log.info("节点注册完成：nodeName={}, nodeId={}, hostIp={}:{}",
+                        name, node.getId(), node.getHostIp(), node.getHostPort());
+            } else {
+                log.info("节点已存在，沿用原记录：nodeName={}, nodeId={}, nodeCode={}",
+                        name, node.getId(), node.getNodeCode());
             }
+            this.nodeId = node.getId();
+            this.nodeCode = node.getNodeCode();
+            return node;
         }
     }
 

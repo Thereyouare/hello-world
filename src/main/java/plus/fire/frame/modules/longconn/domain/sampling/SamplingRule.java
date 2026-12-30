@@ -3,6 +3,7 @@ package plus.fire.frame.modules.longconn.domain.sampling;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -84,14 +85,37 @@ public class SamplingRule {
     }
 
     /**
+     * 【方法职责】
      * 判定本轮是否应该为这条规则生成抽帧请求。
      *
-     * <p>【业务行为】三个条件同时满足才出拍：规则仍是 ACTIVE、当前时刻落在生效时段内、
-     * 节拍已到（从未调度过视为立即到拍）。时段判定与节拍判定使用同一个 {@code now}，
+     * <p>【业务行为】
+     * 三个条件同时满足才出拍：规则仍是 ACTIVE、当前时刻落在生效时段内、
+     * 下一次执行时间与当前时间秒级相等（双方都截断到秒再比较，毫秒不参与判定；
+     * 从未调度过视为立即到拍）。时段判定与节拍判定使用同一个 {@code now}，
      * 保证"最后一拍在时段内、下一拍在时段外"的规则在时段结束后不再出拍，
-     * 恢复时段后按"出拍时刻 + 间隔"重新起步，不会一次性补齐停机期的所有节拍。</p>
+     * 恢复时段后按"出拍时刻 + 间隔"重新起步，不会一次性补齐停机期的所有节拍。
+     * 秒级相等判定的代价：若调度线程在目标秒内一次都没有醒来（该秒内没有任何
+     * tick 命中），相等判定将永远不成立，该规则自此不再出拍——节拍恢复只能依赖
+     * 间隔热更（{@link #updateInterval}）或规则重建，这是"到秒对齐"语义的既定取舍。</p>
+     *
+     * <p>【前置条件】
+     * 由调度线程每 tick 调用；{@code now} 由调度器统一采样且非 null，本方法不校验。</p>
+     *
+     * <p>【后置条件】
+     * 纯判定：不修改任何字段、不推进节拍、不产生任何外部影响；
+     * 出拍后的节拍推进由 {@link #markScheduled(Instant)} 完成。</p>
+     *
+     * <p>【异常语义】
+     * 不抛异常；{@code now} 为 null 或时刻运算异常视为链路缺陷，由调度器侧保证。</p>
+     *
+     * <p>【副作用】
+     * 无（纯内存判定，无 IO、无状态变化、无消息与文件操作）。</p>
+     *
+     * <p>【能力边界】
+     * 只回答"这一轮要不要出拍"；不负责取图执行、节拍推进、窗口维护与重连。</p>
      *
      * @param now 业务时区的当前时刻（调度器统一采样）
+     * @return true = 本轮应为该规则出拍
      */
     public boolean canExecute(ZonedDateTime now) {
         if (status != RuleStatus.ACTIVE) {
@@ -105,7 +129,10 @@ public class SamplingRule {
             // 新规则第一次判定：时段开着就立即出拍，不以启动时刻为基准补历史节拍
             return true;
         }
-        return !now.toInstant().isBefore(next);
+        // 秒级相等判定：下一次执行时间与当前时间都截断到秒再比较，毫秒不参与；
+        // 相等即在目标秒内出拍，早于或晚于目标秒都不出拍（错过目标秒不再追拍）
+        return next.truncatedTo(ChronoUnit.SECONDS)
+                .equals(now.toInstant().truncatedTo(ChronoUnit.SECONDS));
     }
 
     /**
